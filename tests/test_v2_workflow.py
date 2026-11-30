@@ -501,7 +501,7 @@ class WorkflowTests(unittest.TestCase):
         with patch("audio_to_midi.environment.import_module") as imports:
             report = inspect_environment()
         self.assertTrue(report["base_ready"])
-        self.assertEqual(len(imports.call_args_list), 7)
+        self.assertEqual(len(imports.call_args_list), 9)
         self.assertFalse(any(call.args[0] in ("torchcrepe", "basic_pitch", "demucs") for call in imports.call_args_list))
         import json
         output = io.StringIO()

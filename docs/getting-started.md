@@ -574,6 +574,88 @@ with the application.
 There are no editing modes: left-click adds or selects; right-click opens
 a context menu with note information and timing controls.
 
+### Extract an instrument from a stem (experimental)
+
+Select **any stem track** with resolved MIDI notes, including **vocals, drums,
+bass, piano, guitar and other**, then choose
+**File > Extract instrument from stem (experimental)...**. Choose an output
+parent outside the source project/media. The app creates a new timestamped
+folder, without changing the project, source audio or existing exports.
+The extraction snapshots the current Grid and resolved notes, including
+unsaved edits and the detection-level filter; it does not retranscribe.
+
+**Every resolved note across the full stem is considered**: no first-three-bar
+restriction, six-example cap or most-frequent-pitch shortlist. Individual
+measured note trajectories contribute to the tensor rather than being collapsed
+into just a few consensus samples. Pitch-aware onsets and adaptive complete
+post-attack spectral windows support long and short notes. Unusable notes are
+explicitly listed with their IDs and reasons in the audit and completion summary.
+Overlaps are included as mixed observations with reduced fitting weight; the
+feature cannot certify isolation of chord tones or simultaneous drum voices.
+Release fits are measured when possible; unsupported releases are explicitly
+labeled provisional at 150 ms.
+A mixed-instrument stem is not guaranteed to produce one isolated instrument.
+No usable material, missing media and invalid audio fail explicitly. Vocal
+presets retain sampled articulation/vowels, not controllable lyrics or an
+independent singing-voice model.
+
+The worker builds new full-bin sustain extensions and a tensor with a fixed
+20% generated-observation fitting budget per pitched note. Training extensions use
+64 projection passes with the equivalent compiled full-bin transforms; final
+pitched samples use four fast passes.
+The app owns its DSP and preset helpers in `audio_to_midi/sampler`; extraction
+does not import or require the local `experimental` tools or listening reports.
+One worker/native thread limits memory pressure. Bass has E0-E3 roots, playable
+C0-B3; Other has E3-E6 roots, playable C3-B6, extended if the observed range
+exceeds those defaults. Other pitched roles derive octave roots from their
+observed range. Pitched instruments have modeled velocities
+40/80/120, overlapping pitch/velocity zones with linear blends, and long loops
+with one baked 120 ms crossfade. Crossfades are on by default: velocity blends
+use per-voice modulation, so a new note does not change held notes; pitch blends
+use fixed per-key gains. The weights sum to one, avoiding an overlap gain boost.
+These presets require **Decent Sampler 1.14.2 or newer**.
+Loud layers target **-12 dBFS sustain RMS**, 6 dB above the earlier app default,
+with one shared gain per root to preserve layer dynamics. A **-1 dBFS WAV peak
+ceiling** can prevent transient-heavy roots from reaching that target.
+Preset volume adds 5.3 dB to compensate Decent Sampler's documented default
+output attenuation; this is not a polyphonic output-peak guarantee. Adjust the
+sampler's master volume for your mix. No compression is baked into the WAVs.
+Extrapolated pitches/velocities are predictions, not newly recorded samples.
+**Drums** use categorical GM note identities, not harmonic retuning. Each usable
+detected drum key has three one-shot layers with no sustain extension or loop;
+`ampEnvEnabled=false` lets hits finish after note-off, and peak calibration
+preserves relative layer dynamics. Their velocity layers crossfade too, but
+different GM keys never blend. No invented octave drum mapping is used.
+
+Full-stem tensor regression uses all included observations in bounded blocks,
+instead of constructing the small experiment's dense quadratic Gaussian-process
+covariance matrix. The pitch-relative tensor grid has up to 2049 bins (257
+native-frequency bins for drums); the synthesis carrier still retains every
+native FFT bin. This is weighted spectral kernel regression, not a calibrated
+Gaussian-process posterior. Only a representative attack/carrier per pitch is
+retained for export; that does **not** reduce the notes contributing training
+observations. Sample counts vary with the pitch range or detected drum keys.
+
+Progress appears in the status bar. **Cancel** stops the subprocess, including
+long native processing stages. Completed unscaled renders survive in the
+output parent's `.instrument-render-cache`; retrying with the same stem/notes
+reuses valid entries. Changed inputs or synthesis code invalidate those entries.
+Only a validated successful export is published; cancelled/failed staging
+files are removed. The cache is outside the source project and can be removed
+when no extraction is running if disk space is needed.
+Extraction requires at least 1 GiB free disk space and rejects inputs requiring
+more than 512 MiB of decoded source audio. Long stems may need shorter sources.
+
+Open `Instrument/<StemRole>.dspreset` in Decent Sampler;
+leave `Samples` beside the preset. The completion dialog can open the output
+folder. A ZIP, source/sample audit, newly generated tensor arrays, timings and
+a listening report are also provided. Preview release rendering approximates
+the sampler; native Decent Sampler playback is not automatically validated.
+The earlier small bass experiment took about 45 seconds; full-note training
+does more work: the verified 117-note full bass extraction took about **9 minutes
+23 seconds**, including all notes with no exclusions. Timings exclude separation and
+transcription and are not a guarantee for other material.
+
 ### Time-aligned standard notation
 
 Track views show an editable staff below the CQT. Drag the divider to resize

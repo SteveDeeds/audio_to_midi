@@ -36,6 +36,7 @@ from audio_to_midi.application import (
 from audio_to_midi.chord_view import ChordView
 from audio_to_midi.dialogs import NoteInfoDialog, PlaybackSettingsDialog, TappingCalibrationDialog, TimingDialog
 from audio_to_midi.domain import Note, Project, Track
+from audio_to_midi.instruments import InstrumentExport, eligibility as instrument_eligibility, extract_instrument
 from audio_to_midi.midi import export_midi, export_musicxml, import_notes
 from audio_to_midi.musicxml import QUANTIZATIONS
 from audio_to_midi.notation import (
@@ -240,6 +241,7 @@ class ProjectWindow(QMainWindow):
         file.addSeparator()
         self._act(file, "export", "&Export MIDI...", self._export, "Ctrl+E")
         self._act(file, "export_xml", "Export score (MusicXML)...", self._export_score)
+        self._act(file, "extract_instrument", "Extract instrument from stem (experimental)...", self._extract_instrument)
         file.addSeparator()
         self._act(file, "playback", "Playback settings...", self._playback_settings)
         file.addSeparator()
@@ -736,6 +738,7 @@ class ProjectWindow(QMainWindow):
         tapping = self.tapping
         self.speed_choice.setEnabled(not tapping)
         transcribable = track is not None
+        instrument_reason = instrument_eligibility(track)
         rules = {
             "import_stems": (has_mix, "Import a mix first."),
             "import_midi": (track is not None, "Choose a track first."),
@@ -746,6 +749,10 @@ class ProjectWindow(QMainWindow):
                     (t.notes.generated or t.notes.authored) for t in self.project.tracks
                 ),
                 "Transcribe a track or detect chords first.",
+            ),
+            "extract_instrument": (
+                not instrument_reason and not busy and not tapping,
+                instrument_reason or "Finish the current task or downbeat tapping first.",
             ),
             "detect": (has_mix and not tapping, "Import a mix first (File > Import mix)."),
             "tap": (tapping or self.session is not None, "Detect tempo first."),
@@ -2144,6 +2151,69 @@ class ProjectWindow(QMainWindow):
         if path:
             export_midi(self.project, Path(path), selected, include_chords=include_chords)
             self.status.setText(f"{'PARTIAL' if partial else 'Complete'} MIDI exported: {path}")
+
+    def _extract_instrument(self) -> None:
+        track = self.active
+        if track is None:
+            raise ValueError("Choose a stem track first.")
+        reason = instrument_eligibility(track)
+        if reason:
+            raise ValueError(reason)
+        if self.job or self._yourmt3_jobs or self.tapping:
+            raise ValueError("Finish the current task or downbeat tapping first.")
+        scope = "Every resolved note across the full stem is considered for the tensor; there is no bar or example-count limit."
+        if track.role == "drums":
+            scope += " Drum voices are mapped to their original MIDI keys as unlooped one-shots."
+        elif track.role == "vocals":
+            scope += " Vocal samples retain source vowels/articulation; this is not lyric or singing synthesis."
+        if QMessageBox.question(
+            self, "Extract instrument (experimental)",
+            f"{scope}\n\nBuild a Decent Sampler preset "
+            "from the current resolved notes, including unsaved edits? Unusable notes are explicitly "
+            "listed; overlaps contribute mixed observations with reduced weight. Unmeasurable "
+            "releases are labeled provisional. Mixed instruments and bleed may remain.\n\n"
+            "Full-stem training can take several minutes. Processing runs "
+            "in a cancellable worker with one render at a time. Completed renders are cached "
+            "beside the chosen output folder for retrying. Source audio and project are not changed.",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        parent = QFileDialog.getExistingDirectory(
+            self, "Choose instrument output parent (outside source project/media)", str(Path.home()),
+        )
+        if not parent:
+            return
+        output = Path(parent) / f"{track.role.title()}-Instrument-{time.strftime('%Y%m%d-%H%M%S')}"
+        snapshot = deepcopy(self.project)
+        folder = self.folder
+        track_id = track.id
+        self._run(
+            lambda cancel, report: extract_instrument(
+                snapshot, track_id, output, project_folder=folder, cancel=cancel, progress=report,
+            ),
+            self._instrument_exported, "instrument",
+            "Extracting instrument from stem...", reports=True,
+        )
+
+
+    def _instrument_exported(self, result: InstrumentExport) -> None:
+        self.status.setText(f"Instrument exported in {result.seconds:.1f}s: {result.preset}")
+        button = QMessageBox.information(
+            self, "Instrument ready",
+            f"Open this preset in Decent Sampler:\n{result.preset}\n\n"
+            f"Keep Samples beside it. ZIP package:\n{result.archive}\n\n"
+            f"Completed in {result.seconds:.1f}s ({result.cache_hits}/{result.samples} cached renders). "
+            f"Trained from {result.training_notes} notes; {result.excluded_notes} unusable notes "
+            "are listed in the audit. The output folder also contains listening previews and timings.json.",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Open,
+            QMessageBox.StandardButton.Ok,
+        )
+        if button == QMessageBox.StandardButton.Open:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(result.directory))):
+                raise OSError(f"Could not open instrument output folder: {result.directory}")
+
 
     def _export_score(self) -> None:
         chosen = self._export_scope("Export score", "score")

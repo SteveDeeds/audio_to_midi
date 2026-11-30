@@ -3071,5 +3071,39 @@ class EditorTests(unittest.TestCase):
         self.assertEqual((slider.value(), window.balance), (0, 0))
 
 
+    def test_instrument_action_eligibility_and_current_note_snapshot(self):
+        self.assertFalse(self.window.actions["extract_instrument"].isEnabled())
+        self.track.notes.author(F(0), F(2), 28)
+        self.window._refresh()
+        self.assertTrue(self.window.actions["extract_instrument"].isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), patch(
+            "audio_to_midi.ui.QFileDialog.getExistingDirectory", return_value=str(self.root),
+        ), patch.object(self.window, "_run") as run, patch(
+            "audio_to_midi.ui.extract_instrument", return_value="result",
+        ) as extract:
+            self.window._extract_instrument()
+            self.track.notes.author(F(3), F(4), 30)
+            operation = run.call_args.args[0]
+            self.assertEqual(operation(lambda: False, lambda _: None), "result")
+            snapshot = extract.call_args.args[0]
+            self.assertEqual(len(snapshot.track(self.track.id).notes.resolved()), 1)
+            self.assertEqual(run.call_args.args[2], "instrument")
+            self.assertTrue(run.call_args.kwargs["reports"])
+        self.make_vocal()
+        self.assertTrue(self.window.actions["extract_instrument"].isEnabled())
+
+
+    def test_instrument_completion_shows_playable_preset_and_archive_paths(self):
+        from audio_to_midi.instruments import InstrumentExport
+        result = InstrumentExport(self.root, self.root / "Bass.dspreset", self.root / "Bass.zip", 45., 0)
+        with patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok) as info:
+            self.window._instrument_exported(result)
+        self.assertIn(str(result.preset), info.call_args.args[2])
+        self.assertIn(str(result.archive), info.call_args.args[2])
+        self.assertIn("45.0s", self.window.status.text())
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
