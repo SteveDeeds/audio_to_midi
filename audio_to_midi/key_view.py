@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel
 
 from audio_to_midi.chords import KEY_BANDS
 from audio_to_midi.notation import pitch_name
+from audio_to_midi.spectrogram import KEY_BINS_PER_SEMITONE
 
 TRACES = (
     ("Low", "#e8775c"),
@@ -26,7 +27,7 @@ def band_label(name: str) -> str:
 
 
 class KeyChromaChart(QWidget):
-    """Line chart over the 12 pitch classes; each trace is a share of the All total."""
+    """Seven-bin pitch-class traces, each a share of the All total."""
 
     MARGIN_LEFT, MARGIN_RIGHT, MARGIN_TOP, MARGIN_BOTTOM = 46, 16, 16, 30
 
@@ -56,7 +57,7 @@ class KeyChromaChart(QWidget):
         self.profiles, self.keys = {}, {}
         self.update()
 
-    def _point(self, plot: QRectF, pc: int, value: float, top: float) -> QPointF:
+    def _point(self, plot: QRectF, pc: float, value: float, top: float) -> QPointF:
         x = plot.left() + plot.width() * (pc + 0.5) / 12
         return QPointF(x, plot.bottom() - plot.height() * value / top)
 
@@ -98,11 +99,15 @@ class KeyChromaChart(QWidget):
                 continue
             width = 3 if name == "All" else 2
             painter.setPen(QPen(QColor(color), width))
-            points = [self._point(plot, pc, float(vector[pc]), top) for pc in range(12)]
+            bins = KEY_BINS_PER_SEMITONE
+            points = [
+                self._point(plot, (index - bins // 2) / bins, float(value), top)
+                for index, value in enumerate(vector)
+            ]
             painter.drawPolyline(QPolygonF(points))
             painter.setBrush(QColor(color))
             for point in points:
-                painter.drawEllipse(point, width + 1, width + 1)
+                painter.drawEllipse(point, 1.5, 1.5)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             key = self.keys.get(name)
             share = float(self.profiles[name].sum())
@@ -128,9 +133,11 @@ class KeyChromaDialog(QDialog):
         self.message = QLabel()
         self.message.setWordWrap(True)
         caption = QLabel(
-            "Average harmonic energy per pitch class with octaves folded together, split by register. "
-            "'All' is exactly the profile key detection compares with major and minor key templates; "
-            "the Low, Mid and High traces add up to it, so a dominant register shows where the key "
+            "Average harmonic energy with octaves folded together, split by register. "
+            "Seven bins per half step (14.3 cents apart) show tuning offsets: each note label marks "
+            "concert pitch, with three bins on either side (up to +/-42.9 cents). "
+            "Key detection sums each note's seven bins before comparing major and minor key templates. "
+            "The Low, Mid and High traces add up to All, so a dominant register shows where the key "
             "evidence comes from. Each legend entry gives that trace's share and the key it alone suggests."
         )
         caption.setWordWrap(True)

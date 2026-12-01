@@ -187,11 +187,13 @@ class ProjectWindow(QMainWindow):
         self._clock: tuple[float, float, float, float] | None = None  # (monotonic start, from, until, speed)
         self.actions: dict[str, QAction] = {}
         self.tool_buttons: dict[str, QToolButton] = {}
+        self._saved_project = self._project_snapshot()
         self._build()
         self._set_display_theme(str(self.settings.value("view/theme", "dark")))
         self._set_play_cursor(0.0)
         self._sync_tracks()
-        self._saved_project = deepcopy(self.project)
+        self._saved_project = self._project_snapshot()
+        self._update_window_title()
 
     # -- state ------------------------------------------------------------
     @property
@@ -563,8 +565,9 @@ class ProjectWindow(QMainWindow):
         self.track_splitter.addWidget(self.pages)
         self.track_splitter.addWidget(self.staff_panel)
         self.track_splitter.setCollapsible(0, False)
-        self.track_splitter.setStretchFactor(0, 3)
-        self.track_splitter.setStretchFactor(1, 2)
+        self.track_splitter.setStretchFactor(0, 1)
+        self.track_splitter.setStretchFactor(1, 0)
+        self.track_splitter.setSizes([600, self.staff_panel.minimumSizeHint().height()])
         root.addWidget(self.track_splitter, 1)
 
         self.status = StatusLabel()
@@ -700,7 +703,7 @@ class ProjectWindow(QMainWindow):
         self._building = building
         self.summary.setText(self._summary_text())
         self.stages.setText(self._stage_text())
-        self.setWindowTitle(f"{self.project.name} - Audio to MIDI")
+        self._update_window_title()
         self._update_actions()
 
     def _summary_text(self) -> str:
@@ -1021,17 +1024,22 @@ class ProjectWindow(QMainWindow):
     def _load_key_chroma(self, source: str) -> None:
         from audio_to_midi.chords import band_chroma
         from audio_to_midi.notation import spelling
-        from audio_to_midi.spectrogram import LOW_PITCH
+        from audio_to_midi.spectrogram import KEY_BINS_PER_SEMITONE, LOW_PITCH
 
         dialog, project = self._key_dialog, deepcopy(self.project)
         track = next((t for t in project.tracks if t.id == source), None)
         path = track.audio_path if track else project.mix_path
+        if not path:
+            raise ValueError("Import audio before computing the key CQT.")
         identity = (source, _harmony_identity(project) if source == "key" else media_identity(path))
 
         def show(profiles):
             if dialog is not self._key_dialog or dialog.current() != source:
                 return
-            keys = {name: key_from_chroma(vector) if vector.any() else "" for name, vector in profiles.items()}
+            keys = {
+                name: key_from_chroma(vector, bins_per_semitone=KEY_BINS_PER_SEMITONE) if vector.any() else ""
+                for name, vector in profiles.items()
+            }
             dialog.show_result(profiles, spelling(self.project.key), keys)
 
         if identity in self._key_chroma:
@@ -1039,8 +1047,10 @@ class ProjectWindow(QMainWindow):
             return
 
         def work(cancelled):
-            cqt = harmony_cqt(project, cancelled)[2] if source == "key" else mix_cqt(path, cancelled)[0]
-            return band_chroma(cqt, LOW_PITCH)
+            cqt = harmony_cqt(project, cancelled)[2] if source == "key" else mix_cqt(
+                path, cancelled, bins_per_semitone=KEY_BINS_PER_SEMITONE,
+            )[0]
+            return band_chroma(cqt, LOW_PITCH, bins_per_semitone=KEY_BINS_PER_SEMITONE)
 
         def accept(profiles):
             self._key_chroma[identity] = profiles
@@ -1141,8 +1151,11 @@ class ProjectWindow(QMainWindow):
 
     # -- window, zoom and grid ------------------------------------------------
     def _set_window(self, start: Fraction) -> None:
+        previous_start = self.timeline.start
         self.timeline.start = max(Fraction(0), start)
         self.timeline.end = self.timeline.start + self.bars * self.project.grid.bar_beats
+        if self.timeline.start != previous_start and self._clock is None:
+            self._set_play_cursor(self.project.grid.beat_to_seconds(self.timeline.start))
 
     def _navigate(self, direction: int) -> None:
         """Scroll half a screen so the previous view's edge stays in sight."""
@@ -1920,10 +1933,26 @@ class ProjectWindow(QMainWindow):
         self._refresh()
 
     # -- project files ----------------------------------------------------
+    def _project_snapshot(self) -> Project:
+        project = deepcopy(self.project)
+        # Invalidation counters are not edits; undo can restore saved content
+        # while deliberately advancing these counters.
+        project.revision = 0
+        for track in project.tracks:
+            track.revision = track.notes.revision = 0
+        if self.session is not None:
+            timing = project.stages.setdefault("timing", {"source": project.mix_path})
+            timing["beats"] = self.session.to_json()
+        return project
+
+    def _update_window_title(self) -> None:
+        unsaved = self._project_snapshot() != self._saved_project
+        self.setWindowModified(unsaved)
+        self.setWindowTitle(f"{self.project.name}{'*' if unsaved else ''} - Audio to MIDI")
+
     def _confirm_replace(self) -> bool:
-        if self.session is not None or "timing" in self.project.stages:
-            self._store_timing()
-        return self.project == self._saved_project or QMessageBox.question(
+        self._update_window_title()
+        return not self.isWindowModified() or QMessageBox.question(
             self, "Unsaved changes", "Unsaved changes will be lost. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) == QMessageBox.StandardButton.Yes
@@ -1944,7 +1973,8 @@ class ProjectWindow(QMainWindow):
         self._set_window(Fraction(0))
         self._set_play_cursor(0.0)
         self._sync_tracks()
-        self._saved_project = deepcopy(self.project)
+        self._saved_project = self._project_snapshot()
+        self._update_window_title()
 
     def _new(self) -> None:
         if not self._confirm_replace():
@@ -2023,7 +2053,8 @@ class ProjectWindow(QMainWindow):
         if self.session is not None or "timing" in self.project.stages:
             self._store_timing()
         save_project(self.project, self.folder)
-        self._saved_project = deepcopy(self.project)
+        self._saved_project = self._project_snapshot()
+        self._update_window_title()
         self.status.setText(f"Saved {self.folder}")
 
     def _import_mix(self) -> None:
@@ -2194,7 +2225,6 @@ class ProjectWindow(QMainWindow):
             "Extracting instrument from stem...", reports=True,
         )
 
-
     def _instrument_exported(self, result: InstrumentExport) -> None:
         self.status.setText(f"Instrument exported in {result.seconds:.1f}s: {result.preset}")
         button = QMessageBox.information(
@@ -2213,7 +2243,6 @@ class ProjectWindow(QMainWindow):
 
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(result.directory))):
                 raise OSError(f"Could not open instrument output folder: {result.directory}")
-
 
     def _export_score(self) -> None:
         chosen = self._export_scope("Export score", "score")
@@ -2322,10 +2351,16 @@ class ProjectWindow(QMainWindow):
             raise ValueError("Import a mix first (File > Import mix).")
 
         def work(cancel):
+            from audio_to_midi.spectrogram import KEY_BINS_PER_SEMITONE, cqt_image
+
             audio, rate = sf.read(path, dtype="float32", always_2d=True)
             detection = beat_logic.detect(audio.mean(axis=1), rate, cancel)
+            key_cqt = cqt_image(audio, rate, bins_per_semitone=KEY_BINS_PER_SEMITONE)
             try:
-                key = detect_key(detection.cqt)
+                key = detect_key(
+                    key_cqt,
+                    bins_per_semitone=KEY_BINS_PER_SEMITONE,
+                )
             except ValueError:
                 key = ""
             return detection, key
@@ -2846,15 +2881,16 @@ class ProjectWindow(QMainWindow):
         return path
 
     def _set_play_cursor(self, seconds: float, *, follow: bool = False) -> None:
-        self.play_cursor = max(0.0, seconds)
-        self.timeline.playhead = self.chord_view.playhead = self.staff.playhead = self.play_cursor
-        beat = self.project.grid.seconds_to_beat(self.play_cursor)
+        seconds = max(0.0, seconds)
+        beat = self.project.grid.seconds_to_beat(seconds)
         if follow and not self.timeline.start <= beat < self.timeline.end:
             self._cancel(analysis_only=True)
             self._set_window((beat // self.project.grid.bar_beats) * self.project.grid.bar_beats)
             self._load_envelope()
             self._refresh()
             self._queue_visible()
+        self.play_cursor = seconds
+        self.timeline.playhead = self.chord_view.playhead = self.staff.playhead = self.play_cursor
         self.timeline.update()
         self.chord_view.update()
         self.staff.update()

@@ -121,7 +121,9 @@ to the current project folder without a dialog; it asks for a folder only if
 one has not been chosen yet. Closing the window, opening another project, or
 creating a new one warns only when there are changes since the last successful
 save (including analysis results). A failed or canceled save leaves those
-changes unsaved.
+changes unsaved. An asterisk (`*`) after the project name in the window title
+marks unsaved changes and disappears after saving or undoing back to the saved
+content. Merely viewing a project does not trigger the discard warning.
 
 ## 3. Count the bars (Mix view)
 
@@ -658,7 +660,9 @@ transcription and are not a guarantee for other material.
 
 ### Time-aligned standard notation
 
-Track views show an editable staff below the CQT. Drag the divider to resize
+Track views show an editable staff below the CQT, initially just tall enough
+for one staff and its toolbar. Maximizing gives extra height to the CQT.
+Drag the divider to resize
 or collapse it. Piano uses a grand staff; drums use the exported percussion
 positions and noteheads, including kit pieces hidden in the five-lane roll.
 Scroll over the staff to see lower staves; Ctrl+wheel changes the shared
@@ -715,9 +719,10 @@ blank staff space seeks the shared playback cursor. CQT edits update notation
 and staff edits update the CQT; there is no separate editable score.
 
 Use **View > CQT / notation theme > Dark / Light** to change both displays.
-Each submenu contains four palettes: Dark has **Classic**, **Blue to indigo**,
-**Mint to teal**, and **Amber to crimson**; Light has **Saved gradient** plus
-the same three hue paths. The saved light gradient runs through cream,
+Each submenu contains four palettes: Dark has **Classic**, **Yellow to blue**,
+**Green to magenta**, and **Blue to amber**; Light has **Saved gradient** plus
+the same three hue paths, each covering approximately half the hue spectrum
+(180 degrees). The saved light gradient runs through cream,
 yellow-green, green, blue and black. The HSL light palettes increase saturation
 and darken with energy; their dark counterparts increase saturation and brighten.
 Staff ink, note colors, grid lines, selection and playback indicators match the
@@ -728,6 +733,12 @@ Theme switching recolors the cached spectrum without recomputing it. Model and
 chord-analysis CQT inputs retain their existing resolution.
 There is no extra sharpness/suppression filter. Theme changes do not rerun
 transcription, modify project notes, or change MIDI/MusicXML exports.
+
+Hover over the CQT to show a short, thin white line at the cursor's exact pitch
+and gray lines at the first five overtones (2x through 6x its frequency).
+These guides follow the cursor's time position, helping distinguish harmonics
+from chord notes. Guides outside the displayed spectrum are clipped, and all
+guides disappear when the pointer leaves the CQT.
 
 Music glyphs are bundled locally from
 [Steinberg's Bravura](https://github.com/steinbergmedia/bravura), revision
@@ -881,10 +892,14 @@ chroma, and bar/beat lines run through every lane.
   in A minor). Changing the key respells existing chords without redetecting,
   and MusicXML export writes the matching key signature. Detected keys use the
   simpler enharmonic (`Db`, not `C#`).
-- **Model > Advanced > Show key CQT...** plots the 12 pitch classes the key
-  detector reads, folded over octaves, as overlaid traces: Low (A0-B2), Mid
-  (C3-B4), High (C5-C8) and All. All is exactly the key-detection profile and
-  the bands add up to it; the legend shows each band's share of the energy and
+- **Model > Advanced > Show key CQT...** plots seven bins per half step (84
+  bins per octave), folded over octaves, as overlaid traces: Low (A0-B2), Mid
+  (C3-B4), High (C5-C8) and All. Bins are 14.3 cents apart; note labels mark
+  concert pitch, with three bins on either side (up to +/-42.9 cents), so
+  sharp/flat tuning and displaced overtones remain visible. Automatic key
+  detection uses this finer CQT too, summing each note's seven bins into its
+  12-note key profile; chord detection keeps its semitone CQT. In the chart,
+  the bands add up to All; the legend shows each band's share of the energy and
   the key it alone would give. **Compare shapes** scales each trace to 100% so
   quiet registers can be compared. Choose the audio: the key detection input,
   the full mix, or any stem.
@@ -907,8 +922,11 @@ Undo and redo work in the Chords view too. Playback adds voiced chords.
 The play cursor is a vertical green line with an upward-pointing triangle on
 the bar-labeled x-axis. Click that axis to position it without snapping to the
 note grid. **Play** (or Space) plays from the cursor; **Stop** (or Space again)
-stops and leaves the cursor at that position. The view follows it during
-playback. **Home** moves to the start of the screen; a second Home, or Home
+stops and leaves the cursor at that position. While stopped, moving to another
+section with the arrow keys, navigation buttons, or song overview moves the
+cursor to the start of the new screen. During playback, screen changes never
+seek or restart the audio; the view follows the playing cursor.
+**Home** moves to the start of the screen; a second Home, or Home
 when already there, moves to the beginning of the song.
 
 Use **[** to scrub left and **]** to scrub right. Each press moves the cursor

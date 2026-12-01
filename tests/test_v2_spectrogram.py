@@ -9,6 +9,20 @@ from audio_to_midi.spectrogram import (
 
 
 class SpectrogramTests(unittest.TestCase):
+    def test_seven_bin_cqt_resolves_sharp_and_flat_tones(self):
+        rate = 22050
+        time = np.arange(rate * 2) / rate
+        for offset in (-2, 0, 2):
+            with self.subTest(offset=offset):
+                pitch = 69 + offset / 7
+                audio = .3 * np.sin(2 * np.pi * 440 * 2 ** ((pitch - 69) / 12) * time)
+                image = cqt_image(audio, rate, bins_per_semitone=7)
+                self.assertEqual(image.shape[0], 616)
+                self.assertEqual(int(image[:, image.shape[1] // 2].argmax()),
+                                 (69 - LOW_PITCH) * 7 + 3 + offset)
+        self.assertEqual(cqt_image(np.zeros(0), rate, bins_per_semitone=7).shape, (616, 0))
+        self.assertFalse(cqt_image(np.zeros(rate), rate, bins_per_semitone=7).any())
+
     def test_sine_peaks_on_its_semitone_row(self):
         rate = 44100
         time = np.arange(rate * 2) / rate
@@ -109,6 +123,29 @@ class SpectrogramTests(unittest.TestCase):
             filename = {"blue": "blue-indigo.json", "mint": "mint-teal.json", "amber": "amber-crimson.json"}[name]
             preset = GradientSettings.load(Path(__file__).resolve().parents[1] / "experimental" / "gradients" / filename)
             np.testing.assert_array_equal(light, gradient_rgb(levels, preset)[0])
+
+    def test_generated_themes_span_half_the_hue_spectrum_in_both_appearances(self):
+        import colorsys
+        from audio_to_midi.view_theme import view_theme
+
+        levels = np.linspace(0, 1, 201, dtype=np.float32)[None, :]
+        for name, start, end in (("blue", 60, 240), ("mint", 120, 300), ("amber", 210, 30)):
+            for appearance in ("light", "dark"):
+                with self.subTest(name=name, appearance=appearance):
+                    theme = view_theme(f"{appearance}-{name}")
+                    hues = np.array([
+                        colorsys.rgb_to_hls(*(int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)))[0] * 360
+                        for c in theme.cqt_colors
+                    ])
+                    self.assertAlmostEqual(float(hues[0]), start, delta=1)
+                    self.assertAlmostEqual(float(hues[-1]), end, delta=1)
+                    self.assertAlmostEqual(abs(float(hues[-1] - hues[0])), 180, delta=1)
+                    self.assertTrue(np.all(np.diff(hues) * np.sign(end - start) > 0))
+                    rgb = colorize(levels, theme.name)[0]
+                    actual = np.array([colorsys.rgb_to_hls(*(c / 255))[0] * 360 for c in rgb])
+                    expected = np.interp(levels[0], [0, .35, .65, .85, 1], hues)
+                    # Near-neutral endpoints have coarse 8-bit hue quantization.
+                    np.testing.assert_allclose(actual, expected, atol=20)
 
 
 if __name__ == "__main__":

@@ -158,6 +158,30 @@ class RecognizerTests(unittest.TestCase):
         np.testing.assert_allclose(profiles["All"], folded / folded.sum(), rtol=1e-5)
         self.assertTrue(all(not v.any() for v in chords.band_chroma(np.zeros_like(cqt), low).values()))
 
+    def test_fine_chroma_keeps_offsets_and_groups_nearest_notes_for_key(self):
+        from audio_to_midi.application import key_from_chroma
+
+        for offset in (-3, 0, 3):
+            with self.subTest(offset=offset):
+                cqt = np.zeros((616, 20), dtype=np.float32)
+                for pitch in (40, 59, 64, 68, 83):
+                    cqt[(pitch - 21) * 7 + 3 + offset] = 1
+                profiles = chords.band_chroma(cqt, 21, bins_per_semitone=7)
+                self.assertEqual(profiles["All"].shape, (84,))
+                np.testing.assert_allclose(sum(profiles[n] for n in ("Low", "Mid", "High")),
+                                           profiles["All"])
+                self.assertAlmostEqual(profiles["All"].sum(), 1)
+                self.assertEqual(profiles["Low"].argmax(), 4 * 7 + 3 + offset)
+                self.assertEqual(set(np.flatnonzero(profiles["High"])), {11 * 7 + 3 + offset})
+                self.assertEqual(key_from_chroma(profiles["All"], bins_per_semitone=7), "E")
+                self.assertEqual(detect_key(cqt, bins_per_semitone=7), "E")
+        silent = np.zeros((616, 0), dtype=np.float32)
+        self.assertTrue(all(not v.any() for v in chords.band_chroma(
+            silent, 21, bins_per_semitone=7,
+        ).values()))
+        with self.assertRaisesRegex(ValueError, "No pitched harmony"):
+            detect_key(silent, bins_per_semitone=7)
+
     def test_silence_is_no_chord(self):
         cqt, low = self.image(100)
         segments = chords.recognize(cqt, low, 0.01, Grid(120, 4, 4), 1.0)
@@ -213,7 +237,7 @@ class RecognizerTests(unittest.TestCase):
             image[pitch - low] = 1.0
         for supplied, expected_key, expected_chord in (("Bm", "Bm", "F#m"), ("", "B", "F#")):
             with self.subTest(key=supplied), patch(
-                "audio_to_midi.application.mix_cqt", return_value=(image, 0.01, 1.0),
+                "audio_to_midi.application.harmony_cqt", return_value=(image, None, image, 0.01, 1.0),
             ), patch("audio_to_midi.application.detect_key", return_value="B"):
                 project = Project("id", "Song", Grid(), mix_path="mix.wav", key=supplied)
                 key, segments = analyze_harmony(project)
@@ -328,6 +352,22 @@ class StemHarmonyTests(unittest.TestCase):
         project = self.project(stems, key="")
         self.assertNotEqual(detect_key(harmony_cqt(project)[0]), "B")  # chord audio, bass included
         self.assertEqual(analyze_harmony(project)[0], "B")
+
+    def test_detuned_mix_has_fine_key_cqt_but_semitone_chord_cqt(self):
+        from audio_to_midi.application import harmony_cqt
+
+        for offset in (-2 / 7, 2 / 7):
+            with self.subTest(offset=offset):
+                project = self.project({"piano": self.tone(
+                    59 + offset, 63 + offset, 66 + offset, 70 + offset, 71 + offset,
+                )}, key="")
+                project.tracks = []
+                chord, bass, key, _, _ = harmony_cqt(project)
+                self.assertEqual(chord.shape[0], 88)
+                self.assertIsNone(bass)
+                self.assertEqual(key.shape[0], 616)
+                self.assertEqual(detect_key(key, bins_per_semitone=7), "B")
+                self.assertEqual(analyze_harmony(project)[0], "B")
 
     def test_missing_stems_fall_back_to_the_mix(self):
         from audio_to_midi.application import harmony_sources, stems_for_chords

@@ -47,15 +47,15 @@ THEMES = {
 }
 
 for name, label, light_colors, dark_colors in (
-    ("blue", "Blue to indigo",
-     ("#f6f8f8", "#80a1ce", "#1d32a7", "#090762", "#060024"),
-     ("#070809", "#2d4c75", "#4159de", "#807df6", "#bfb2ff")),
-    ("mint", "Mint to teal",
-     ("#f7f8f6", "#80ce91", "#1da772", "#076257", "#002124"),
-     ("#070907", "#2d753c", "#41dea2", "#7df6e8", "#b2f9ff")),
-    ("amber", "Amber to crimson",
-     ("#f8f8f6", "#ceaa80", "#a7451d", "#621207", "#240000"),
-     ("#090807", "#75542d", "#de6f41", "#f68c7d", "#ffb2b2")),
+    ("blue", "Yellow to blue",
+     ("#f8f8f6", "#80ce84", "#1da7a0", "#073062", "#000024"),
+     ("#090907", "#2d7530", "#41ded6", "#7db3f6", "#b2b2ff")),
+    ("mint", "Green to magenta",
+     ("#f6f8f6", "#80cace", "#1d24a7", "#390762", "#240024"),
+     ("#070907", "#2d7175", "#4149de", "#bf7df6", "#ffb2ff")),
+    ("amber", "Blue to amber",
+     ("#f6f7f8", "#80cea3", "#5ba71d", "#625d07", "#241200"),
+     ("#070809", "#2d754d", "#88de41", "#f6f07d", "#ffd9b2")),
 ):
     for appearance, colors in (("light", light_colors), ("dark", dark_colors)):
         key = f"{appearance}-{name}"

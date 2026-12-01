@@ -98,6 +98,36 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(self.window.actions["detect_words"].isEnabled())
         self.assertTrue(self.window.actions["import_words"].isEnabled())
 
+    def test_instrument_action_eligibility_and_current_note_snapshot(self):
+        self.assertFalse(self.window.actions["extract_instrument"].isEnabled())
+        self.track.notes.author(F(0), F(2), 28)
+        self.window._refresh()
+        self.assertTrue(self.window.actions["extract_instrument"].isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), patch(
+            "audio_to_midi.ui.QFileDialog.getExistingDirectory", return_value=str(self.root),
+        ), patch.object(self.window, "_run") as run, patch(
+            "audio_to_midi.ui.extract_instrument", return_value="result",
+        ) as extract:
+            self.window._extract_instrument()
+            self.track.notes.author(F(3), F(4), 30)
+            operation = run.call_args.args[0]
+            self.assertEqual(operation(lambda: False, lambda _: None), "result")
+            snapshot = extract.call_args.args[0]
+            self.assertEqual(len(snapshot.track(self.track.id).notes.resolved()), 1)
+            self.assertEqual(run.call_args.args[2], "instrument")
+            self.assertTrue(run.call_args.kwargs["reports"])
+        self.make_vocal()
+        self.assertTrue(self.window.actions["extract_instrument"].isEnabled())
+
+    def test_instrument_completion_shows_playable_preset_and_archive_paths(self):
+        from audio_to_midi.instruments import InstrumentExport
+        result = InstrumentExport(self.root, self.root / "Bass.dspreset", self.root / "Bass.zip", 45., 0)
+        with patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok) as info:
+            self.window._instrument_exported(result)
+        self.assertIn(str(result.preset), info.call_args.args[2])
+        self.assertIn(str(result.archive), info.call_args.args[2])
+        self.assertIn("45.0s", self.window.status.text())
+
     def test_word_publication_is_undoable_and_saved_without_changing_notes(self):
         from audio_to_midi.storage import load_project, save_project
         from audio_to_midi.vocal_words import note_key
@@ -829,7 +859,7 @@ class EditorTests(unittest.TestCase):
         self.assertIsNone(timeline.overview_cqt)
         self.assertEqual(timeline.overview_duration, 0)
 
-    def test_overview_click_shows_clicked_section_at_current_zoom_without_seeking(self):
+    def test_overview_click_shows_clicked_section_and_aligns_stopped_cursor(self):
         window, timeline = self.window, self.window.timeline
         ident = window._cqt_identity(str(self.wav))
         window._overview_ready(ident, np.ones((88, 800), dtype=np.float32), 40)
@@ -848,8 +878,81 @@ class EditorTests(unittest.TestCase):
                     self.assertLessEqual(timeline.start, clicked)
                     self.assertGreaterEqual(timeline.end, clicked)
                     self.assertEqual(timeline.end - timeline.start, window.bars * window.project.grid.bar_beats)
-                    self.assertEqual(window.play_cursor, 0)
+                    self.assertEqual(window.play_cursor, max(
+                        0.0, window.project.grid.beat_to_seconds(timeline.start)))
+                    self.assertEqual(window.timeline.playhead, window.play_cursor)
+                    self.assertEqual(window.chord_view.playhead, window.play_cursor)
+                    self.assertEqual(window.staff.playhead, window.play_cursor)
             self.assertEqual(queue.call_count, 3)
+
+    def test_stopped_arrow_navigation_plays_from_new_screen_start(self):
+        from PySide6.QtTest import QTest
+
+        window = self.window
+        window.bars = 1
+        window._set_window(F(0))
+        window._refresh()
+        window.show()
+        window.activateWindow()
+        window.timeline.setFocus()
+        self.app.processEvents()
+        played = []
+        window.preview = SimpleNamespace(
+            play_audio=lambda stereo, rate: played.append((stereo, rate)),
+            stop=lambda: None, close_port=lambda: None,
+        )
+        with patch.object(window, "_queue_visible"):
+            for key, expected in ((Qt.Key.Key_Right, 1.0), (Qt.Key.Key_Left, 0.0)):
+                with self.subTest(key=key):
+                    window._set_play_cursor(.25)
+                    QTest.keyClick(window.timeline, key)
+                    self.assertEqual(window.play_cursor, expected)
+                    self.assertEqual(window.timeline.playhead, expected)
+                    self.assertEqual(window.chord_view.playhead, expected)
+                    self.assertEqual(window.staff.playhead, expected)
+                    with patch("audio_to_midi.ui.time.monotonic", return_value=100.0):
+                        window._play()
+                        self.assertEqual(window._clock[1], expected)
+                        self.assertEqual(len(played[-1][0]), round((2.0 - expected) * 8000))
+                        window._stop()
+
+    def test_screen_changes_during_playback_do_not_seek_and_stop_keeps_position(self):
+        window = self.window
+        sf.write(self.wav, np.zeros(48000), 8000)
+        window.bars = 1
+        window._set_window(F(0))
+        window._refresh()
+        window.preview = SimpleNamespace(
+            play_audio=lambda stereo, rate: None,
+            stop=lambda: None, close_port=lambda: None,
+        )
+        window._set_play_cursor(.25)
+        with patch.object(window, "_queue_visible"), \
+                patch("audio_to_midi.ui.time.monotonic", return_value=100.0):
+            window._play()
+            clock = window._clock
+            window._navigate(1)
+            window._overview_navigate(5.0)
+            self.assertEqual(window.play_cursor, .25)
+            self.assertEqual(window._clock, clock)
+            with patch("audio_to_midi.ui.time.monotonic", return_value=102.0):
+                window._tick()
+                self.assertEqual(window.timeline.start, F(4))
+                self.assertEqual(window.play_cursor, 2.25)
+                self.assertEqual(window._clock, clock)
+                window._stop()
+                self.assertEqual(window.play_cursor, 2.25)
+                self.assertIsNone(window._clock)
+
+    def test_unchanged_screen_preserves_explicit_cursor(self):
+        window = self.window
+        window._set_play_cursor(.25)
+        with patch.object(window, "_queue_visible"):
+            window._navigate(-1)
+            window._overview_navigate(0.0)
+            window._zoom(1)
+        self.assertEqual(window.timeline.start, F(0))
+        self.assertEqual(window.play_cursor, .25)
 
     def use_neural_vocals(self):
         self.track.role = "vocals"
@@ -1226,6 +1329,45 @@ class EditorTests(unittest.TestCase):
         loaded = load_project(self.window.folder)
         self.assertEqual(loaded.tracks[0].notes.resolved(), self.track.notes.resolved())
 
+    def test_title_and_warning_follow_edits_undo_redo_and_save(self):
+        window = self.window
+        window.folder = self.root / "project"
+        window._save()
+        clean_title = f"{window.project.name} - Audio to MIDI"
+        self.assertEqual(window.windowTitle(), clean_title)
+        window._navigate(1)
+        self.assertEqual(window.windowTitle(), clean_title)
+        window.confidence_slider.setValue(75)
+        self.assertEqual(window.windowTitle(), f"{window.project.name}* - Audio to MIDI")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            self.assertFalse(window._confirm_replace())
+        window._undo()
+        self.assertEqual(window.windowTitle(), clean_title)
+        with patch.object(QMessageBox, "question") as question:
+            self.assertTrue(window._confirm_replace())
+        question.assert_not_called()
+        window._redo()
+        self.assertIn("*", window.windowTitle())
+        with patch("audio_to_midi.ui.save_project", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                window._save()
+        self.assertIn("*", window.windowTitle())
+        window._save()
+        self.assertEqual(window.windowTitle(), clean_title)
+
+    def test_checking_clean_timing_metadata_does_not_create_changes(self):
+        window = self.window
+        window.project.stages["timing"] = {"source": None}
+        window._reset_state()
+        before = deepcopy(window.project)
+        window._refresh()
+        with patch.object(QMessageBox, "question") as question:
+            self.assertTrue(window._confirm_replace())
+            self.assertTrue(window._confirm_replace())
+        question.assert_not_called()
+        self.assertEqual(window.project, before)
+        self.assertNotIn("*", window.windowTitle())
+
     def test_save_existing_project_has_no_dialog_and_exit_has_no_warning(self):
         from PySide6.QtGui import QCloseEvent
         from audio_to_midi.ui import QFileDialog
@@ -1270,6 +1412,7 @@ class EditorTests(unittest.TestCase):
             self.window._open()
             self.assertTrue(self.window._confirm_replace())
         question.assert_not_called()
+        self.assertNotIn("*", self.window.windowTitle())
         self.window.project.tracks[0].training.append({"label": 1})
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.assertFalse(self.window._confirm_replace())
@@ -1279,6 +1422,7 @@ class EditorTests(unittest.TestCase):
 
         window = ProjectWindow()
         try:
+            self.assertNotIn("*", window.windowTitle())
             with patch.object(QMessageBox, "question") as question:
                 self.assertTrue(window._confirm_replace())
             question.assert_not_called()
@@ -1286,6 +1430,7 @@ class EditorTests(unittest.TestCase):
                 QFileDialog, "getExistingDirectory", return_value=str(self.root),
             ):
                 window._new()
+            self.assertNotIn("*", window.windowTitle())
             with patch.object(QMessageBox, "question") as question:
                 self.assertTrue(window._confirm_replace())
             question.assert_not_called()
@@ -1303,6 +1448,7 @@ class EditorTests(unittest.TestCase):
         with patch.object(QFileDialog, "getExistingDirectory", return_value=""):
             self.window._save()
         self.assertIsNone(self.window.folder)
+        self.assertIn("*", self.window.windowTitle())
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.assertFalse(self.window._confirm_replace())
 
@@ -1314,8 +1460,12 @@ class EditorTests(unittest.TestCase):
         self.window.session = BeatSession([Beat(i * 0.5, 0.9) for i in range(16)], 120, 8)
         self.window._save()
         self.window.session.pin(0, 1)
+        before = deepcopy(self.window.project)
+        self.window._refresh()
+        self.assertIn("*", self.window.windowTitle())
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.assertFalse(self.window._confirm_replace())
+        self.assertEqual(self.window.project, before)
 
     def test_analysis_after_save_is_unsaved_and_declining_exit_keeps_window_open(self):
         from PySide6.QtGui import QCloseEvent
@@ -1325,6 +1475,7 @@ class EditorTests(unittest.TestCase):
         self.window._save()
         result = Prediction(F(0), F(4), (Note("generated", F(0), F(1), 60),), ())
         self.window._publish((token(self.window.project, self.track), result))
+        self.assertIn("*", self.window.windowTitle())
         event = QCloseEvent()
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question:
             self.window.closeEvent(event)
@@ -1694,9 +1845,9 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(menus[0].menuAction().associatedObjects()[0].title(), "&Model")
         runs = []
         window._run = lambda *args, **kwargs: runs.append(args)
-        cqt = np.zeros((88, 20), dtype=np.float32)
+        cqt = np.zeros((616, 20), dtype=np.float32)
         for pitch in (40, 59, 64, 68, 83):
-            cqt[pitch - 21] = 1.0
+            cqt[(pitch - 21) * 7 + 5] = 1.0
         action.trigger()
         dialog = window._key_dialog
         self.assertIsInstance(dialog, KeyChromaDialog)
@@ -1706,6 +1857,8 @@ class EditorTests(unittest.TestCase):
             work, accept = runs[-1][:2]
             accept(work(lambda: False))
         self.assertEqual(set(dialog.chart.profiles), {"Low", "Mid", "High", "All"})
+        self.assertEqual(dialog.chart.profiles["All"].shape, (84,))
+        self.assertEqual(dialog.chart.profiles["Low"].argmax(), 4 * 7 + 5)
         self.assertEqual(dialog.chart.keys["All"], "E")
         self.assertIn("E", dialog.message.text())
         self.assertFalse(dialog.chart.grab().isNull())
@@ -1719,11 +1872,47 @@ class EditorTests(unittest.TestCase):
             work, accept = runs[-1][:2]
             accept(work(lambda: False))
         self.assertEqual(load.call_args.args[0], window.project.tracks[0].audio_path)
+        self.assertEqual(load.call_args.kwargs["bins_per_semitone"], 7)
         runs.clear()
         dialog.source.setCurrentIndex(0)
         self.assertEqual(runs, [], "results are cached per source")
         self.assertEqual(dialog.chart.keys["All"], "E")
         dialog.close()
+
+    def test_notation_defaults_to_one_staff_and_stays_compact_when_window_grows(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        height = window.staff_panel.height()
+        self.assertGreaterEqual(window.staff.height(), window.staff.minimumHeight())
+        self.assertLessEqual(height, window.staff_panel.minimumSizeHint().height() + 4)
+        roll_height = window.pages.height()
+        window.resize(1600, 1100)
+        self.app.processEvents()
+        self.assertAlmostEqual(window.staff_panel.height(), height, delta=4)
+        self.assertGreater(window.pages.height(), roll_height)
+        window.track_splitter.setSizes([400, 300])
+        self.app.processEvents()
+        self.assertGreater(window.staff_panel.height(), height)
+
+    def test_tempo_detection_uses_seven_bin_cqt_for_key(self):
+        from audio_to_midi.beats import Beat
+
+        window = self.window
+        self._mix_only(seconds=4)
+        runs = []
+        window._run = lambda *args, **kwargs: runs.append(args)
+        detection = SimpleNamespace(beats=[Beat(0, 1), Beat(.5, 1)], candidate_bpm=120, duration=4)
+        cqt = np.zeros((616, 20), dtype=np.float32)
+        for pitch in (40, 59, 64, 68, 83):
+            cqt[(pitch - 21) * 7 + 1] = 1
+        with patch("audio_to_midi.ui.beat_logic.detect", return_value=detection), \
+                patch("audio_to_midi.spectrogram.cqt_image", return_value=cqt) as spectrum:
+            window._detect()
+            result, key = runs[0][0](lambda: False)
+        self.assertIs(result, detection)
+        self.assertEqual(key, "E")
+        self.assertEqual(spectrum.call_args.kwargs["bins_per_semitone"], 7)
 
     def test_missing_model_installs_before_analysis(self):
         window = self.window
@@ -2813,9 +3002,11 @@ class EditorTests(unittest.TestCase):
         window._set_play_cursor(2.0 - hop / 2)
         window._scrub(1)
         self.assertEqual(window.timeline.start, F(4))
+        self.assertEqual(window.play_cursor, 2.0)
         window._set_window(F(4))
         window._refresh()
         window._scrub(-1)
+        self.assertAlmostEqual(window.play_cursor, 2.0 - hop)
         self.assertLess(window.timeline.start, F(4))
         self.assertLessEqual(window.timeline.start, window.project.grid.seconds_to_beat(window.play_cursor))
         self.assertGreater(window.timeline.end, window.project.grid.seconds_to_beat(window.play_cursor))
@@ -3069,40 +3260,6 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(int(window.settings.value("preview/balance")), 100)
         slider.mouseDoubleClickEvent(None)
         self.assertEqual((slider.value(), window.balance), (0, 0))
-
-
-    def test_instrument_action_eligibility_and_current_note_snapshot(self):
-        self.assertFalse(self.window.actions["extract_instrument"].isEnabled())
-        self.track.notes.author(F(0), F(2), 28)
-        self.window._refresh()
-        self.assertTrue(self.window.actions["extract_instrument"].isEnabled())
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), patch(
-            "audio_to_midi.ui.QFileDialog.getExistingDirectory", return_value=str(self.root),
-        ), patch.object(self.window, "_run") as run, patch(
-            "audio_to_midi.ui.extract_instrument", return_value="result",
-        ) as extract:
-            self.window._extract_instrument()
-            self.track.notes.author(F(3), F(4), 30)
-            operation = run.call_args.args[0]
-            self.assertEqual(operation(lambda: False, lambda _: None), "result")
-            snapshot = extract.call_args.args[0]
-            self.assertEqual(len(snapshot.track(self.track.id).notes.resolved()), 1)
-            self.assertEqual(run.call_args.args[2], "instrument")
-            self.assertTrue(run.call_args.kwargs["reports"])
-        self.make_vocal()
-        self.assertTrue(self.window.actions["extract_instrument"].isEnabled())
-
-
-    def test_instrument_completion_shows_playable_preset_and_archive_paths(self):
-        from audio_to_midi.instruments import InstrumentExport
-        result = InstrumentExport(self.root, self.root / "Bass.dspreset", self.root / "Bass.zip", 45., 0)
-        with patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok) as info:
-            self.window._instrument_exported(result)
-        self.assertIn(str(result.preset), info.call_args.args[2])
-        self.assertIn(str(result.archive), info.call_args.args[2])
-        self.assertIn("45.0s", self.window.status.text())
-
-
 
 
 if __name__ == "__main__":

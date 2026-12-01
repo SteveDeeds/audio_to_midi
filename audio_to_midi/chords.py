@@ -192,22 +192,26 @@ def fold_chroma(cqt: np.ndarray, low_pitch: int, reduce: str = "sum") -> np.ndar
 KEY_BANDS = (("Low", 21, 48), ("Mid", 48, 72), ("High", 72, 109))  # A0-B2, C3-B4, C5-C8
 
 
-def band_chroma(cqt: np.ndarray, low_pitch: int, bands=KEY_BANDS) -> dict[str, np.ndarray]:
+def band_chroma(
+    cqt: np.ndarray, low_pitch: int, bands=KEY_BANDS, *, bins_per_semitone: int = 1,
+) -> dict[str, np.ndarray]:
     """Time-averaged pitch-class energy per register plus ``All``, as shares of All's total.
 
-    ``All`` is exactly the profile key detection correlates; the bands add up to it.
+    Fine bins retain their offsets within each pitch class; summing each group
+    of bins gives the profile key detection correlates. The bands add up to All.
     """
     power = harmonic_power(cqt)
     rows = power.mean(axis=1) if power.shape[1] else np.zeros(power.shape[0], dtype=np.float32)
-    pitches = low_pitch + np.arange(len(rows))
+    pitches = low_pitch + np.arange(len(rows)) // bins_per_semitone
+    classes = (low_pitch * bins_per_semitone + np.arange(len(rows))) % (12 * bins_per_semitone)
     profiles = {}
     for name, lo, hi in bands:
-        vector = np.zeros(12)
+        vector = np.zeros(12 * bins_per_semitone)
         inside = (pitches >= lo) & (pitches < hi)
-        np.add.at(vector, pitches[inside] % 12, rows[inside])
+        np.add.at(vector, classes[inside], rows[inside])
         profiles[name] = vector
-    everything = np.zeros(12)
-    np.add.at(everything, pitches % 12, rows)
+    everything = np.zeros(12 * bins_per_semitone)
+    np.add.at(everything, classes, rows)
     total = float(everything.sum())
     profiles["All"] = everything
     return {name: vector / total if total > 0 else vector for name, vector in profiles.items()}
