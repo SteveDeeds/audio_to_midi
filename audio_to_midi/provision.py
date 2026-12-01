@@ -43,7 +43,8 @@ FEATURES: dict[str, list[tuple[str, list[str]]]] = {
         ("pretty_midi", ["pretty_midi>=0.2.9"]), ("basic_pitch", ["--no-deps", "basic-pitch==0.4.0"]),
     ],
     "piano_hr": [("torch", ["torch"]), ("piano_transcription_inference", ["piano-transcription-inference>=0.0.6"])],
-    "adtof": [("torch", ["torch"]), ("adtof_pytorch", [
+    "adtof": [("sklearn", ["scikit-learn>=1.3"]), ("threadpoolctl", ["threadpoolctl>=3"]),
+              ("torch", ["torch"]), ("adtof_pytorch", [
         "adtof-pytorch @ git+https://github.com/xavriley/ADTOF-pytorch@85c192e78f716ea0b111cc8a5ee4a8f6a3a4f8a9",
     ])],
     "demucs": [("torch", ["torch"]), ("demucs", ["demucs>=4.0.1"])],

@@ -90,14 +90,15 @@ class DrumLevels:
             cls: np.sqrt(power[(freqs >= lo) & (freqs < hi)].mean(axis=0))
             for cls, (lo, hi) in DRUM_BANDS_HZ.items()
         }
+        self.bands[None] = np.sqrt(power.mean(axis=0))
 
-    def level(self, cls: int, time: float) -> float:
+    def level(self, cls: int | None, time: float) -> float:
         rms = self.bands[cls]
         a = max(0, int(np.floor((time + DRUM_WINDOW_SECONDS[0]) / self.hop_seconds)))
         b = min(len(rms), int(np.ceil((time + DRUM_WINDOW_SECONDS[1]) / self.hop_seconds)) + 1)
         return float(rms[a:b].max()) if b > a else 0.0
 
-    def velocities(self, hits: list[tuple[float, int]]) -> list[int]:
+    def velocities(self, hits: list[tuple[float, int | None]]) -> list[int]:
         """Velocity per (time, class) hit; each kit piece is scaled to its own loud hits."""
         levels = [self.level(cls, time) for time, cls in hits]
         references = {}

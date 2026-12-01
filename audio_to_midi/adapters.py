@@ -75,6 +75,7 @@ class TrackBackend:
         self._legacy_features = bool(track.settings.get("onset_profile"))
         self._cqt_data = None
         self._drum_levels = None
+        self._drum_fingerprints = None
         self._path = track.audio_path
         self._source = input_source(track)
         self._inference_path = project.mix_path if self._source == "mix" else track.audio_path
@@ -315,6 +316,30 @@ class TrackBackend:
             if self._drum_levels is None:
                 self._drum_levels = velocity.DrumLevels(self.audio, self.sr)
             hits = list(provider.hits())
+            authored = {(note.start, note.pitch) for note in track.notes.authored}
+            positives = {
+                (max(Fraction(0), grid.snap(grid.seconds_to_beat(float(label["start"])))), int(label["pitch"]))
+                for label in track.training if label.get("domain") == "drum" and label["keep"]
+            } & authored
+            if positives:
+                from audio_to_midi.drum_fingerprints import DrumFingerprints
+
+                def check():
+                    if cancelled():
+                        raise Cancelled()
+
+                if self._drum_fingerprints is None:
+                    report("Preparing CPU drum fingerprints from cached evidence...")
+                    self._drum_fingerprints = DrumFingerprints(
+                        self.audio, self.sr, provider._act, grid, check)
+                report("Applying positive drum fingerprints...")
+                existing = {(max(Fraction(0), grid.snap(grid.seconds_to_beat(hit.time))), hit.midi)
+                            for hit in hits}
+                for hit in self._drum_fingerprints.suggest(positives, check):
+                    key = (self._drum_fingerprints.beat(hit.time), hit.midi)
+                    if key not in existing:
+                        hits.append(hit)
+                        existing.add(key)
             levels = self._drum_levels.velocities([(hit.time, drum_class(hit.midi)) for hit in hits])
             notes = []
             for hit, level in zip(hits, levels):

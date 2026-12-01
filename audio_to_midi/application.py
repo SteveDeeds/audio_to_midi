@@ -99,6 +99,7 @@ def identity(project: Project, track: Track) -> str:
         "harmony": harmony_identity(project),
         "settings": {k: v for k, v in track.settings.items() if k not in ("coverage", "coverage_identity", "vocal_words")},
         "training": track.training, "revision": track.revision,
+        **({"drum_fingerprint_policy": 1} if track.role == "drums" and track.model == "adtof" else {}),
         **({"vocal_boundary_policy": 1} if track.role == "vocals" else {}),
         **({"vocal_syllable_policy": 1} if track.model in VOCAL_MODELS else {}),
     }, sort_keys=True).encode()).hexdigest()

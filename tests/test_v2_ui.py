@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from audio_to_midi.adapters import Prediction
 from audio_to_midi.application import add_stem, publish, token
 from audio_to_midi.domain import Note
+from audio_to_midi.feedback import FeedbackError, FeedbackJournal
 from audio_to_midi.ui import ProjectWindow
 
 
@@ -39,6 +40,9 @@ class EditorTests(unittest.TestCase):
             str(self.root / "settings.ini"), QSettings.Format.IniFormat))
         settings.start()
         self.addCleanup(settings.stop)
+        journal = patch("audio_to_midi.ui.FeedbackJournal", lambda: FeedbackJournal(self.root / "feedback"))
+        journal.start()
+        self.addCleanup(journal.stop)
         self.window = ProjectWindow()
         self.window.auto.setChecked(False)
         self.track = add_stem(self.window.project, self.wav, "bass")
@@ -127,6 +131,160 @@ class EditorTests(unittest.TestCase):
         self.assertIn(str(result.preset), info.call_args.args[2])
         self.assertIn(str(result.archive), info.call_args.args[2])
         self.assertIn("45.0s", self.window.status.text())
+
+    def test_feedback_captures_confirm_reject_and_undo_without_a_project_save(self):
+        window = self.window
+        proposal = Note("proposal", F(0), F(1), 60, confidence=.8)
+        other = Note("untouched", F(1), F(2), 72, confidence=.8)
+        self.track.notes.generated = [proposal, other]
+        window._refresh()
+        window._confirm_note(proposal)
+        first = window.feedback.events(window.project.id, self.track.id)
+        self.assertEqual([e["action"] for e in first], ["confirm"])
+        self.assertIsNone(window.folder)
+        self.assertEqual(first[0]["before"][0]["proposal"]["confidence"], .8)
+        identity = window.feedback.context(window.project, self.track)["identity_sha256"]
+        self.assertEqual([e["label"] for e in window.feedback.examples(window.project.id, self.track.id, identity)], [1])
+        window._undo()
+        self.assertFalse(window.feedback.examples(window.project.id, self.track.id, identity))
+        window._redo()
+        window._remove_note(window.timeline.selected or self.track.notes.authored[0])
+        events = window.feedback.events(window.project.id, self.track.id)
+        self.assertEqual([e["action"] for e in events], ["confirm", "undo", "redo", "reject"])
+        self.assertEqual(events[1]["target"], first[0]["id"])
+        self.assertEqual(events[2]["target"], first[0]["id"])
+        self.assertEqual([e["label"] for e in window.feedback.examples(window.project.id, self.track.id, identity)], [0])
+        self.assertIn(other, self.track.notes.generated)
+
+    def test_feedback_velocity_resize_and_lyric_edits_are_not_pitch_rejections(self):
+        window = self.window
+        proposal = Note("proposal", F(0), F(1), 60, confidence=.8)
+        self.track.notes.generated = [proposal]
+        window._refresh()
+        window._confirm_note(proposal)
+        old = self.track.notes.authored[0]
+        window._replace_note(old, old.start, old.end, old.pitch, 75, lyric="private lyric")
+        old = self.track.notes.authored[0]
+        window._resize_note(old, F(3, 2))
+        events = window.feedback.events(window.project.id, self.track.id)
+        self.assertEqual(events[1]["fields"], ["velocity", "lyric"])
+        self.assertEqual(events[2]["fields"], ["end"])
+        self.assertNotIn("private lyric", str(events))
+        identity = window.feedback.context(window.project, self.track)["identity_sha256"]
+        self.assertEqual([e["label"] for e in window.feedback.examples(window.project.id, self.track.id, identity)], [1])
+
+    def test_feedback_failure_rolls_back_notes_training_and_undo_history(self):
+        window = self.window
+        proposal = Note("proposal", F(0), F(1), 60, confidence=.8)
+        self.track.notes.generated = [proposal]
+        window._refresh()
+        before = window._edit_state(self.track)
+        for target, error in (
+            ("audio_to_midi.feedback.FeedbackJournal.record", FeedbackError("disk full")),
+            ("audio_to_midi.feedback.note_data", ValueError("invalid proposal")),
+        ):
+            with self.subTest(target=target):
+                with patch(target, side_effect=error):
+                    with self.assertRaisesRegex(FeedbackError, "rolled back"):
+                        window._confirm_note(proposal)
+                self.assertEqual(window._edit_state(self.track), before)
+                self.assertEqual(self.track.notes.generated, [proposal])
+                self.assertFalse(window._history[self.track.id])
+                self.assertFalse(window.feedback.events(window.project.id))
+
+    def test_feedback_failure_rolls_back_undo_and_redo_with_event_histories(self):
+        window = self.window
+        proposal = Note("proposal", F(0), F(1), 60, confidence=.8)
+        self.track.notes.generated = [proposal]
+        window._refresh()
+        window._confirm_note(proposal)
+        for operation in (window._undo, window._redo):
+            before = window._edit_state(self.track)
+            histories = deepcopy((window._history, window._future,
+                                  window._feedback_history, window._feedback_future))
+            with patch.object(window.feedback, "record", side_effect=FeedbackError("disk full")):
+                with self.assertRaisesRegex(FeedbackError, "rolled back"):
+                    operation()
+            self.assertEqual(window._edit_state(self.track), before)
+            self.assertEqual((window._history, window._future,
+                              window._feedback_history, window._feedback_future), histories)
+            operation()
+        self.assertEqual([e["action"] for e in window.feedback.events(window.project.id)],
+                         ["confirm", "undo", "redo"])
+
+    def test_feedback_rejection_after_metadata_edits_keeps_one_original_scored_example(self):
+        window = self.window
+        proposal = Note("proposal", F(0), F(1), 60, confidence=.8)
+        self.track.notes.generated = [proposal]
+        window._refresh()
+        window._confirm_note(proposal)
+        old = self.track.notes.authored[0]
+        window._replace_note(old, old.start, old.end, old.pitch, 90)
+        window._remove_note(self.track.notes.authored[0])
+        identity = window.feedback.context(window.project, self.track)["identity_sha256"]
+        examples = window.feedback.examples(window.project.id, self.track.id, identity)
+        self.assertEqual([(e["id"], e["confidence"], e["label"]) for e in examples],
+                         [("proposal", .8, 0)])
+
+    def test_feedback_resume_does_not_fit_decisions_undone_while_capture_was_off(self):
+        window = self.window
+        proposal = Note("proposal", F(0), F(1), 60, confidence=.8)
+        self.track.notes.generated = [proposal]
+        window._refresh()
+        window._confirm_note(proposal)
+        window.actions["capture_feedback"].trigger()
+        window._undo()
+        window.actions["capture_feedback"].trigger()
+        identity = window.feedback.context(window.project, self.track)["identity_sha256"]
+        self.assertFalse(window.feedback.examples(window.project.id, self.track.id, identity))
+
+    def test_feedback_pitch_correction_and_undo_preserve_original_candidates(self):
+        window = self.window
+        wrong = Note("wrong", F(0), F(1), 60, confidence=.8)
+        right = Note("right", F(0), F(1), 64, confidence=.7)
+        self.track.notes.generated = [wrong, right]
+        window._refresh()
+        window._confirm_note(wrong)
+        old = self.track.notes.authored[0]
+        window._replace_note(old, old.start, old.end, 64, old.velocity)
+        identity = window.feedback.context(window.project, self.track)["identity_sha256"]
+        examples = window.feedback.examples(window.project.id, self.track.id, identity)
+        self.assertEqual({e["id"]: e["label"] for e in examples}, {"wrong": 0, "right": 1})
+        window._undo()
+        examples = window.feedback.examples(window.project.id, self.track.id, identity)
+        self.assertEqual({e["id"]: e["label"] for e in examples}, {"wrong": 1})
+        window._redo()
+        examples = window.feedback.examples(window.project.id, self.track.id, identity)
+        self.assertEqual({e["id"]: e["label"] for e in examples}, {"wrong": 0, "right": 1})
+
+    def test_feedback_diagnostics_never_publish_or_change_notes(self):
+        window = self.window
+        self.track.notes.generated = [
+            Note(f"note-{i}", F(i, 2), F(i + 1, 2), 60 if i % 2 else 72, confidence=.7)
+            for i in range(8)]
+        window._refresh()
+        for note in list(self.track.notes.generated)[:6]:
+            if note.pitch == 60:
+                window._confirm_note(note)
+            else:
+                window._remove_note(note)
+        before = deepcopy(self.track)
+        with patch.object(QMessageBox, "information") as dialog:
+            window._feedback_diagnostics()
+        self.assertEqual(self.track, before)
+        self.assertIn("No generated or authored notes were changed", dialog.call_args.args[2])
+
+    def test_staff_context_can_explicitly_confirm_without_labeling_selection(self):
+        window = self.window
+        proposal = Note("proposal", F(0), F(1), 60, confidence=.8)
+        self.track.notes.generated = [proposal]
+        window._refresh()
+        window._select_note(proposal)
+        self.assertFalse(window.feedback.events(window.project.id))
+        with patch.object(window, "_popup", side_effect=lambda menu, at: next(
+                a for a in menu.actions() if a.text() == "Confirm note").trigger()):
+            window._info_menu(0., proposal, None)
+        self.assertEqual(window.feedback.events(window.project.id)[0]["action"], "confirm")
 
     def test_word_publication_is_undoable_and_saved_without_changing_notes(self):
         from audio_to_midi.storage import load_project, save_project
