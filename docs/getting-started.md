@@ -424,6 +424,46 @@ note just selects it. A click on the release edge also confirms; dragging the
 edge still resizes. Right-click and choose **Info...** to open the note dialog
 without confirming merely by opening it.
 
+### Local feedback collection
+
+**Model > Advanced > Capture local edit feedback** is enabled by default.
+Confirmations, additions, deletions, pitch/timing/velocity/lyric edits, splits,
+joins, rests, onset edits, clears and Undo/Redo are recorded immediately, even
+before the project has been saved. In the staff view, use the note's context
+menu **Confirm note**; selecting or auditioning a staff note does not confirm it.
+The piano roll's existing blue-note click confirmation is unchanged.
+
+The versioned journal is separate from the project and disposable inference
+cache. On Windows it lives at
+`%LOCALAPPDATA%\audio-to-midi\feedback\feedback.sqlite3`, outside OneDrive.
+Set `ATM_FEEDBACK_DIR` before launching to choose another local folder.
+It records note values, original proposal confidence when available, audio
+content hashes, grid/decoder configuration, installed package versions and an
+application code fingerprint. It does **not** copy audio, lyrics, project names,
+absolute media paths, or upload anything. Provenance describes the configuration
+at the edit, not a guaranteed historical checkpoint identity for older proposals.
+
+**Export this project's feedback...** writes a local JSON-lines file for later
+analysis. Keep the associated project/audio separately if you want to reproduce
+the musical context. Exports contain musical note data; review sharing and source
+rights before sending them elsewhere.
+
+Capture failures are shown explicitly and roll back the affected note edit or
+Undo/Redo, rather than silently losing its training data. You can disable capture
+to keep editing without a journal. Re-enabling starts a new diagnostic epoch so
+unrecorded edits cannot silently leave stale training decisions active.
+
+**Song feedback diagnostics...** runs a small, read-only contextual fit from
+captured, scored confirmations/rejections and matched user additions. It uses a
+raw-confidence prior, not the offline-trained benchmark prior, a diagnostic
+cutoff of 0.5 and at least five eligible reviews. It shows how many proposals
+would differ; it never changes generated notes, authored notes, or the AI slider,
+and these counts are not accuracy measurements. Missing additions without
+matching model confidence are retained in the journal but not fitted by this
+diagnostic. Timing/velocity/lyric/structural edits are not blindly turned into
+wrong-pitch labels; undo/redo reverses the original decisions. Actual automatic
+song-specific reranking remains disabled pending real-stem validation.
+
 Velocity comes from how loud the note is in its stem: the power at the note's
 pitch and its first harmonics over the note's first 200 ms, compared with the
 loudest notes of the whole stem (General MIDI curve, so 12 dB quieter is about
@@ -729,6 +769,37 @@ keys. Clicking a lane adds that drum (GM notes 49, 42, 47, 38 and 36). Imported
 drum notes appear in their lane (an open hi-hat, 46, shows as Hi-hat and keeps
 its note); kit pieces ADTOF does not model are not drawn, but stay in the MIDI
 export, and a note at the top of the view says how many are hidden.
+
+With **ADTOF**, confirming or adding a hit also teaches positive acoustic
+fingerprints for this song. Up to ten overlapping micro-clusters per drum
+family match different mixtures: a tom with a snare or cymbal wash can still
+teach that tom independently, without turning other simultaneous drums off.
+Prior cymbal wash is context, not a new cymbal onset label.
+Review anywhere and in any order; there is no four-bar or 50-hit limit.
+With automatic analysis enabled, each correction refreshes proposals through
+the existing background worker. Otherwise, request analysis to apply edits.
+
+Deleted hits remain rejected at their edited positions and still teach ADTOF's
+threshold/relabel logic. Acoustic negative propagation is deliberately disabled;
+untouched notes and absent classes are unknown, not negative examples.
+Green authored notes and rejections retain precedence over generated proposals.
+Undo/Redo and saved projects replay the current corrections rather than
+accumulating stale positive fingerprints.
+
+Acoustic features and clusters are built lazily after the first positive
+correction, on one CPU thread in the analysis worker. Subsequent corrections
+reuse them and cached ADTOF activations, without rerunning the neural network.
+Only derived caches are disposable; edits stay in the project.
+Older ADTOF proposal coverage is invalidated once for the new postprocessing
+policy; cached neural evidence is still reusable.
+Fingerprint proposals use acoustic similarity for the **AI notes** filter,
+not a calibrated model probability; native ADTOF proposals retain hit strength.
+Kit pieces outside ADTOF's five families use generic acoustic features and
+broadband hit loudness, and remain preserved in export.
+This ports the positive-only experimental approach, not its fixed review
+window: clusters fit unlabelled candidate hits and new user additions are
+transformed into those fixed clusters. The three-song benchmark percentages
+are not a new accuracy guarantee for this unrestricted app workflow.
 
 **Edit > Undo / Redo** (Ctrl+Z / Ctrl+Y) work per track. **Edit > Clear
 track** and **Clear all** remove notes and corrections (undoable per track).

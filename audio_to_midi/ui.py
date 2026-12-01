@@ -8,6 +8,7 @@ Source audio is never changed; counted beats and pins form the grid's tempo map.
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from fractions import Fraction
 from pathlib import Path
@@ -36,6 +37,7 @@ from audio_to_midi.application import (
 from audio_to_midi.chord_view import ChordView
 from audio_to_midi.dialogs import NoteInfoDialog, PlaybackSettingsDialog, TappingCalibrationDialog, TimingDialog
 from audio_to_midi.domain import Note, Project, Track
+from audio_to_midi.feedback import FeedbackError, FeedbackJournal, note_data
 from audio_to_midi.midi import export_midi, export_musicxml, import_notes
 from audio_to_midi.musicxml import QUANTIZATIONS
 from audio_to_midi.notation import (
@@ -152,6 +154,11 @@ class ProjectWindow(QMainWindow):
         self._analysis_first = True
         self.preview = None
         self.settings = QSettings("audio_to_midi", "v2")
+        self.feedback = FeedbackJournal()
+        self.feedback.epoch = self.settings.value("feedback/epoch", "") or self.feedback.new_epoch()
+        self.settings.setValue("feedback/epoch", self.feedback.epoch)
+        self._feedback_history: dict[str, list[str | None]] = {}
+        self._feedback_future: dict[str, list[str | None]] = {}
         self.sound_device = self.settings.value("preview/output", "") or None
         self.latency_ms = int(self.settings.value("preview/midi_latency_ms", 0))
         self.playback_speed = 1.0
@@ -319,6 +326,13 @@ class ProjectWindow(QMainWindow):
             self.actions["chord_template"].setChecked(True)
         advanced = model.addMenu("&Advanced")
         self._act(advanced, "key_chroma", "Show &key CQT...", self._show_key_chroma)
+        capture = self._act(
+            advanced, "capture_feedback", "Capture local edit feedback",
+            self._set_capture_feedback, checkable=True)
+        capture.setChecked(self.settings.value("feedback/capture_enabled", True, type=bool))
+        capture.setToolTip("Save explicit edits locally, including unsaved projects. No audio or lyrics are copied or uploaded.")
+        self._act(advanced, "feedback_diagnostics", "Song feedback diagnostics...", self._feedback_diagnostics)
+        self._act(advanced, "export_feedback", "Export this project's feedback...", self._export_feedback)
 
         helper = bar.addMenu("&Help")
         self._act(helper, "help", "&Getting started", self._help, "F1")
@@ -1532,21 +1546,13 @@ class ProjectWindow(QMainWindow):
         self._history.setdefault(key, []).append(self._state(key))
         self._history[key] = self._history[key][-100:]
         self._future[key] = []
+        self._feedback_history.setdefault(key, []).append(None)
+        self._feedback_history[key] = self._feedback_history[key][-100:]
+        self._feedback_future[key] = []
         self._cancel(analysis_only=True)
 
-    def _restore(self, source, target) -> None:
-        key = self._history_key()
-        if not source.get(key):
-            return
-        self._cancel(analysis_only=True)
-        target.setdefault(key, []).append(self._state(key))
-        state = source[key].pop()
-        if key == CHORDS:
-            self.project.chords = state
-            self.project.revision += 1
-            self._refresh()
-            return
-        track = self.project.track(key)
+    @staticmethod
+    def _apply_edit_state(track: Track, state: tuple) -> None:
         authored, rejections, onsets, training, imported, detection_level, words = state
         track.notes.authored = authored
         track.notes.rejections = rejections
@@ -1561,8 +1567,95 @@ class ProjectWindow(QMainWindow):
             track.settings.pop("vocal_words", None)
         else:
             track.settings["vocal_words"] = words
-        track.notes.revision += 1
+
+    @contextmanager
+    def _feedback_edit(self, track: Track, action: str, before=(), *, fields=(), region=None, target=None):
+        if not self.actions["capture_feedback"].isChecked():
+            yield
+            return
+        context = self.feedback.context(self.project, track)
+        state = self._edit_state(track)
+        generated = list(track.notes.generated)
+        stores = (self._history, self._future, self._feedback_history, self._feedback_future)
+        histories = [(store, list(store.get(track.id, []))) for store in stores]
+        try:
+            yield
+            if action in ("undo", "redo", "clear") or self._edit_state(track) != state:
+                event = self.feedback.record(self.project, track, action, context, list(before), state,
+                                             fields=tuple(fields), region=region, target=target)
+                if action not in ("undo", "redo") and self._feedback_history.get(track.id):
+                    self._feedback_history[track.id][-1] = event
+        except FeedbackError as exc:
+            self._apply_edit_state(track, state)
+            track.notes.generated = generated
+            for store, saved in histories:
+                store[track.id] = saved
+            track.notes.revision += 1
+            track.revision += 1
+            self.project.revision += 1
+            self._refresh()
+            raise FeedbackError(f"Edit rolled back because feedback could not be saved: {exc}") from exc
+
+    def _restore(self, source, target) -> None:
+        key = self._history_key()
+        if not source.get(key):
+            return
+        self._cancel(analysis_only=True)
+        if key == CHORDS:
+            target.setdefault(key, []).append(self._state(key))
+            self.project.chords = source[key].pop()
+            self.project.revision += 1
+            self._refresh()
+            return
+        track = self.project.track(key)
+        undo = source is self._history
+        source_ids = self._feedback_history if undo else self._feedback_future
+        target_ids = self._feedback_future if undo else self._feedback_history
+        event = source_ids.get(key, [None])[-1] if source_ids.get(key) else None
+        with self._feedback_edit(track, "undo" if undo else "redo", target=event):
+            target.setdefault(key, []).append(self._state(key))
+            self._apply_edit_state(track, source[key].pop())
+            target_ids.setdefault(key, []).append(source_ids[key].pop() if source_ids.get(key) else None)
+            track.notes.revision += 1
         self._edited(track)
+
+    def _export_feedback(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export local feedback (no audio or lyrics)", f"feedback-{self.project.id}.jsonl",
+            "Feedback JSON lines (*.jsonl)")
+        if path:
+            count = self.feedback.export(self.project.id, Path(path))
+            self.status.setText(f"Exported {count} feedback events to {path}")
+
+    def _set_capture_feedback(self, checked: bool) -> None:
+        self.settings.setValue("feedback/capture_enabled", checked)
+        if checked:
+            self.settings.setValue("feedback/epoch", self.feedback.new_epoch())
+
+    def _feedback_diagnostics(self) -> None:
+        from audio_to_midi.song_feedback import diagnose
+
+        track = self._require_transcribable()
+        context = self.feedback.context(self.project, track)
+        candidates = [note_data(self.project, n) for n in track.notes.generated if n.confidence is not None]
+        if not candidates:
+            raise ValueError("No scored model proposals are available. Feedback is still captured for unscored notes.")
+        rows = np.asarray([[n["start_seconds"], n["end_seconds"], n["pitch"], n["confidence"]]
+                           for n in candidates], dtype=float)
+        examples = self.feedback.examples(self.project.id, track.id, context["identity_sha256"])
+        result = diagnose(rows, examples, .5)
+        QMessageBox.information(
+            self, "Song feedback diagnostics (read-only)",
+            f"Local journal: {self.feedback.path}\n"
+            f"Eligible reviews: {result['eligible_reviews']} "
+            f"({result['positive_reviews']} confirmed, {result['negative_reviews']} rejected)\n"
+            f"Diagnostic cutoff: 0.5; raw-confidence prior, not the offline-trained experiment prior.\n"
+            f"Baseline proposals kept: {result['baseline_kept']}\n"
+            f"Contextual shadow proposals kept: {result['shadow_kept']}\n"
+            f"Different suggestions: {result['different_suggestions']}\n"
+            "At least five scored reviews are needed. Missing-note additions without matching model "
+            "confidence are recorded but not fitted here. These counts are not accuracy scores. "
+            "No generated or authored notes were changed.")
 
     def _undo(self) -> None:
         self._restore(self._history, self._future)
@@ -1597,12 +1690,14 @@ class ProjectWindow(QMainWindow):
         track = self._require_transcribable()
         if beat < self.timeline.start or beat >= min(self.timeline.end, track_end(self.project, track)):
             raise ValueError("Onset is outside the active audio interval.")
-        self._checkpoint()
-        if keep:
-            track.notes.add_onset(beat)
-        else:
-            track.notes.delete_onset(beat, self.timeline.end)
-        record_onset(track, beat, keep)
+        with self._feedback_edit(track, "onset", fields=("accept_onset" if keep else "reject_onset",),
+                                 region=(beat, beat + self.project.grid.subdivision)):
+            self._checkpoint()
+            if keep:
+                track.notes.add_onset(beat)
+            else:
+                track.notes.delete_onset(beat, self.timeline.end)
+            record_onset(track, beat, keep)
         self._edited()
 
     def _clamp_release(self, start: Fraction, end: Fraction, pitch: int, ignore=None) -> Fraction:
@@ -1620,11 +1715,12 @@ class ProjectWindow(QMainWindow):
         stop = self._clamp_release(beat, end, pitch)
         if beat < 0 or stop <= beat:
             raise ValueError("Note is outside the audio.")
-        self._checkpoint()
-        track.notes.author(beat, stop, pitch)
-        record_onset(track, beat, True)
-        if track.role == "drums":
-            record_drum(track, self.project, beat, stop, pitch, True)
+        with self._feedback_edit(track, "add"):
+            self._checkpoint()
+            track.notes.author(beat, stop, pitch)
+            record_onset(track, beat, True)
+            if track.role == "drums":
+                record_drum(track, self.project, beat, stop, pitch, True)
         self._edited()
         self._select_at(beat, pitch)
         self._audition(beat, pitch)
@@ -1659,11 +1755,12 @@ class ProjectWindow(QMainWindow):
         if note.source != "generated":
             self._select_note(note)
             return
-        self._checkpoint()
-        confirmed = track.notes.author(note.start, note.end, note.pitch, note.velocity, note.lyric)
-        record_onset(track, note.start, True)
-        if track.role == "drums":
-            record_drum(track, self.project, note.start, note.end, note.pitch, True)
+        with self._feedback_edit(track, "confirm", [note]):
+            self._checkpoint()
+            confirmed = track.notes.author(note.start, note.end, note.pitch, note.velocity, note.lyric)
+            record_onset(track, note.start, True)
+            if track.role == "drums":
+                record_drum(track, self.project, note.start, note.end, note.pitch, True)
         self._edited(track)
         self._select_note(confirmed)
 
@@ -1691,13 +1788,18 @@ class ProjectWindow(QMainWindow):
         end = self._clamp_release(start, end, pitch, ignore=old)
         if end <= start:
             raise ValueError("The note would have no length.")
-        self._checkpoint()
-        self.active.notes.reject(old.start, old.end, old.pitch)
-        self.active.notes.author(start, end, pitch, velocity, old.lyric if lyric is None else lyric)
-        record_onset(self.active, start, True)
-        if self.active.role == "drums":
-            record_drum(self.active, self.project, old.start, old.end, old.pitch, False)
-            record_drum(self.active, self.project, start, end, pitch, True)
+        fields = [name for name, before, after in (
+            ("start", old.start, start), ("end", old.end, end), ("pitch", old.pitch, pitch),
+            ("velocity", old.velocity, velocity), ("lyric", old.lyric, old.lyric if lyric is None else lyric),
+        ) if before != after]
+        with self._feedback_edit(self.active, "edit", [old], fields=fields):
+            self._checkpoint()
+            self.active.notes.reject(old.start, old.end, old.pitch)
+            self.active.notes.author(start, end, pitch, velocity, old.lyric if lyric is None else lyric)
+            record_onset(self.active, start, True)
+            if self.active.role == "drums":
+                record_drum(self.active, self.project, old.start, old.end, old.pitch, False)
+                record_drum(self.active, self.project, start, end, pitch, True)
         self._edited()
         self._select_at(start, pitch)
 
@@ -1728,10 +1830,11 @@ class ProjectWindow(QMainWindow):
     def _remove_note(self, note) -> None:
         if not self.active or note not in self._rows:
             raise ValueError("The note changed before it could be removed; try again.")
-        self._checkpoint()
-        self.active.notes.reject(note.start, note.end, note.pitch)
-        if self.active.role == "drums":
-            record_drum(self.active, self.project, note.start, note.end, note.pitch, False)
+        with self._feedback_edit(self.active, "reject", [note]):
+            self._checkpoint()
+            self.active.notes.reject(note.start, note.end, note.pitch)
+            if self.active.role == "drums":
+                record_drum(self.active, self.project, note.start, note.end, note.pitch, False)
         self._edited()
 
     def _next_note(self, note: Note) -> Note | None:
@@ -1757,18 +1860,19 @@ class ProjectWindow(QMainWindow):
         if track.role == "vocals" and (note.lyric is not None or following.lyric is not None):
             labels = note_words(resolved, self.project.grid, track.settings.get("vocal_words"))
             lyric = " ".join(text for n in (note, following) if (text := labels.get(note_key(n))))
-        self._checkpoint()
-        for old in (note, following):
-            track.notes.reject(old.start, old.end, old.pitch)
+        with self._feedback_edit(track, "join", [note, following]):
+            self._checkpoint()
+            for old in (note, following):
+                track.notes.reject(old.start, old.end, old.pitch)
+                if track.role == "drums":
+                    record_drum(track, self.project, old.start, old.end, old.pitch, False)
+            joined = track.notes.author(note.start, end, note.pitch, note.velocity, lyric)
+            if not any(n not in (note, following) and n.start == following.start for n in resolved):
+                track.notes.onsets = [b for b in track.notes.onsets if b != following.start]
+                record_onset(track, following.start, False)
+            record_onset(track, note.start, True)
             if track.role == "drums":
-                record_drum(track, self.project, old.start, old.end, old.pitch, False)
-        joined = track.notes.author(note.start, end, note.pitch, note.velocity, lyric)
-        if not any(n not in (note, following) and n.start == following.start for n in resolved):
-            track.notes.onsets = [b for b in track.notes.onsets if b != following.start]
-            record_onset(track, following.start, False)
-        record_onset(track, note.start, True)
-        if track.role == "drums":
-            record_drum(track, self.project, note.start, end, note.pitch, True)
+                record_drum(track, self.project, note.start, end, note.pitch, True)
         self._edited(track)
         self._select_note(joined)
 
@@ -1779,16 +1883,16 @@ class ProjectWindow(QMainWindow):
         split = self.project.grid.snap(beat)
         if not note.start < split < note.end:
             raise ValueError("Right-click inside the note to split at an interior grid position.")
-        self._checkpoint()
-        track.notes.reject(note.start, note.end, note.pitch)
-        first = track.notes.author(note.start, split, note.pitch, note.velocity, note.lyric)
-        track.notes.author(split, note.end, note.pitch, note.velocity, "" if note.lyric is not None else None)
-        record_onset(track, note.start, True)
-        record_onset(track, split, True)
-        if track.role == "drums":
-            record_drum(track, self.project, note.start, note.end, note.pitch, False)
-            record_drum(track, self.project, note.start, split, note.pitch, True)
-            record_drum(track, self.project, split, note.end, note.pitch, True)
+        with self._feedback_edit(track, "split", [note]):
+            self._checkpoint()
+            track.notes.reject(note.start, note.end, note.pitch)
+            first = track.notes.author(note.start, split, note.pitch, note.velocity, note.lyric)
+            track.notes.author(split, note.end, note.pitch, note.velocity, "" if note.lyric is not None else None)
+            record_onset(track, note.start, True)
+            record_onset(track, split, True)
+            if track.role == "drums":
+                record_drum(track, self.project, note.start, note.end, note.pitch, False)
+                record_drum(track, self.project, split, note.end, note.pitch, True)
         self._edited(track)
         self._select_note(first)
 
@@ -1810,9 +1914,10 @@ class ProjectWindow(QMainWindow):
         self._rest_range(note.start, note.end)
 
     def _rest_range(self, start: Fraction, end: Fraction) -> None:
-        self._require_transcribable()
-        self._checkpoint()
-        self.active.notes.reject(start, end, None)
+        track = self._require_transcribable()
+        with self._feedback_edit(track, "rest", region=(start, end)):
+            self._checkpoint()
+            track.notes.reject(start, end, None)
         self._edited()
 
     def _popup(self, menu: QMenu, at) -> None:
@@ -1830,6 +1935,8 @@ class ProjectWindow(QMainWindow):
             join.setEnabled(self._next_note(note) is not None)
             divide = menu.addAction("Split note", lambda: self._guard(lambda: self._split_note(note, split)))
             divide.setEnabled(note.start < split < note.end)
+            if note.source == "generated":
+                menu.addAction("Confirm note", lambda: self._guard(lambda: self._confirm_note(note)))
             if self.active.role == "vocals":
                 menu.addAction("Edit lyric...", lambda: self._guard(lambda: self._edit_lyric(note)))
             menu.addSeparator()
@@ -1870,15 +1977,16 @@ class ProjectWindow(QMainWindow):
             self._remove_note(self.timeline.selected)
 
     def _clear(self, track: Track) -> None:
-        self._checkpoint(track.id)
-        track.notes.generated = []
-        track.notes.authored = []
-        track.notes.rejections = []
-        track.notes.onsets = []
-        track.notes.revision += 1
-        track.training = []
-        track.settings.pop("imported_midi", None)
-        track.revision += 1
+        with self._feedback_edit(track, "clear"):
+            self._checkpoint(track.id)
+            track.notes.generated = []
+            track.notes.authored = []
+            track.notes.rejections = []
+            track.notes.onsets = []
+            track.notes.revision += 1
+            track.training = []
+            track.settings.pop("imported_midi", None)
+            track.revision += 1
 
     def _clear_track(self) -> None:
         track = self.active
@@ -1924,6 +2032,8 @@ class ProjectWindow(QMainWindow):
     def _reset_state(self) -> None:
         self._history.clear()
         self._future.clear()
+        self._feedback_history.clear()
+        self._feedback_future.clear()
         self.taps = []
         self.session = None
         timing = self.project.stages.get("timing") or {}
