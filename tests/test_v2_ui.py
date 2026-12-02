@@ -2948,6 +2948,98 @@ class EditorTests(unittest.TestCase):
         dialog.close()
         self.assertFalse(window.grab().toImage().isNull())
 
+    def test_drum_headers_reorder_insert_and_choose_outputs(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtTest import QTest
+        from audio_to_midi.drum_lanes import lanes_for
+
+        window, timeline = self.window, self.window.timeline
+        drums = add_stem(window.project, self.wav, "drums")
+        drums.notes.author(F(0), F(1, 4), 49)
+        window._sync_tracks()
+        window.tracks.setCurrentIndex(window.tracks.findData(drums.id))
+        window.resize(1280, 1100)
+        window.show()
+        self.app.processEvents()
+        left, right, none = Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier
+
+        def header(row):
+            return QPoint(20, round(timeline._rows_top() + (row + .5) * timeline._row_height()))
+
+        before = lanes_for(drums)
+        QTest.mousePress(timeline, left, none, header(0))
+        QTest.mouseMove(timeline, header(2))
+        QTest.mouseRelease(timeline, left, none, header(2))
+        self.assertEqual([lane.id for lane in lanes_for(drums)], ["hihat", "tom", "cymbal", "snare", "kick"])
+        self.assertEqual(drums.notes.authored[0].pitch, 49)
+        window._undo()
+        self.assertEqual(lanes_for(drums), before)
+        window._redo()
+
+        QTest.mouseMove(timeline, header(2))
+        self.assertEqual(timeline._hovered_lane, "cymbal")
+        with patch.object(timeline.drum_choice, "showPopup"):
+            QTest.mouseClick(timeline, left, none, header(2))
+        choice = timeline.drum_choice
+        self.assertEqual(choice.currentData(), 49)
+        self.assertEqual(choice.findData(38), -1, "other lanes' outputs cannot be selected")
+        index = choice.findData(51)
+        choice.setCurrentIndex(index)
+        choice.activated.emit(index)
+        self.assertEqual(lanes_for(drums)[2].pitch, 51)
+        self.assertEqual(lanes_for(drums)[2].name, "Ride Cymbal")
+        self.assertEqual(drums.notes.authored[0].pitch, 51)
+        self.assertEqual(lanes_for(drums)[2].family, before[0].family)
+        window._undo()
+        self.assertEqual(drums.notes.authored[0].pitch, 49)
+
+        for label, offset in (("Add lane above", 0), ("Add lane below", 1)):
+            with patch.object(window, "_popup") as popup:
+                QTest.mouseClick(timeline, right, none, header(2))
+            menu = popup.call_args.args[0]
+            actions = {action.text(): action for action in menu.actions()}
+            actions[label].trigger()
+            lanes = lanes_for(drums)
+            self.assertEqual(len(lanes), 6)
+            self.assertNotIn(lanes[2 + offset].id, {lane.id for lane in before})
+            self.assertEqual(lanes[3 if offset == 0 else 2].id, "cymbal")
+            from audio_to_midi.storage import load_project, save_project
+            path = self.root / "drum-project"
+            save_project(window.project, path)
+            self.assertEqual(lanes_for(load_project(path).track(drums.id)), lanes)
+            window._undo()
+            self.assertEqual(len(lanes_for(drums)), 5)
+
+        QTest.mouseClick(timeline, left, none, header(1))
+        self.app.processEvents()
+        self.assertTrue(choice.view().isVisible())
+        QTest.keyClick(choice.view(), Qt.Key.Key_Escape)
+        self.assertFalse(choice.isVisible())
+        self.assertEqual(len(lanes_for(drums)), 5)
+
+    def test_drum_rows_stay_compact_and_unused_space_is_not_a_lane(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtTest import QTest
+
+        window, timeline = self.window, self.window.timeline
+        drums = add_stem(window.project, self.wav, "drums")
+        window._sync_tracks()
+        window.tracks.setCurrentIndex(window.tracks.findData(drums.id))
+        window.show()
+        for height in (500, 1400):
+            timeline.resize(1000, height)
+            self.assertEqual(timeline._row_height(), 20)
+        blank_y = timeline._rows_top() + 5 * 20 + 10
+        self.assertFalse(timeline._in_roll(timeline.KEYS + 50, blank_y))
+        with patch.object(window, "_audition"):
+            QTest.mouseClick(timeline, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                             QPoint(round(timeline._x(F(1, 8))), round(blank_y)))
+        self.assertFalse(drums.notes.authored)
+        with patch.object(window, "_roll_menu") as menu:
+            QTest.mouseClick(timeline, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier,
+                             QPoint(round(timeline._x(F(1, 8))), round(blank_y)))
+        menu.assert_not_called()
+
     def test_drum_lane_remap_is_atomic_undoable_and_preserves_simultaneous_rejection(self):
         from dataclasses import replace
         from audio_to_midi.drum_lanes import lanes_for

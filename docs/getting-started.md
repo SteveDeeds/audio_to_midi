@@ -864,6 +864,13 @@ hi-hat 46 stays separate from closed hi-hat 42, and toms, ride/crash, and unusua
 percussion are not hidden or silently collapsed. Simultaneous hits stay
 independently editable. Scroll the mouse wheel over the drum roll, or use its
 vertical scrollbar, when there are more rows than fit on screen.
+Rows stay at their compact 20-pixel height even when the window is maximized.
+Drag a lane name up or down to reorder it. Right-click a lane name for
+**Add lane above** or **Add lane below**; the new lane uses an unused drum output.
+Click a lane name to choose a drum from the dropdown (the small arrow appears
+on hover). This updates its name and remaps existing and future hits; outputs
+already assigned to other lanes are excluded. Reordering, insertion, and drum
+selection are saved with the track and support Undo/Redo.
 
 Choose **Transcription > Drum lanes...** to rename a lane or select its MIDI output
 from 0-127; standard GM notes include instrument names. **Add lane** creates

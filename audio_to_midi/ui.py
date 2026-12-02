@@ -36,7 +36,7 @@ from audio_to_midi.application import (
 )
 from audio_to_midi.chord_view import ChordView
 from audio_to_midi.dialogs import DrumLanesDialog, NoteInfoDialog, PlaybackSettingsDialog, TappingCalibrationDialog, TimingDialog
-from audio_to_midi.drum_lanes import lanes_for, remap_generated, set_lanes
+from audio_to_midi.drum_lanes import DrumLane, drum_name, lanes_for, remap_generated, set_lanes
 from audio_to_midi.domain import Note, Project, Track
 from audio_to_midi.instruments import InstrumentExport, eligibility as instrument_eligibility, extract_instrument
 from audio_to_midi.feedback import FeedbackError, FeedbackJournal, note_data
@@ -488,6 +488,12 @@ class ProjectWindow(QMainWindow):
         self.timeline.zoom_requested.connect(lambda steps: self._guard(lambda: self._zoom(-steps)))
         self.timeline.cursor_requested.connect(lambda seconds: self._guard(lambda: self._seek_cursor(seconds)))
         self.timeline.overview_requested.connect(lambda seconds: self._guard(lambda: self._overview_navigate(seconds)))
+        self.timeline.drum_lane_moved.connect(
+            lambda identity, row: self._guard(lambda: self._move_drum_lane(identity, row)))
+        self.timeline.drum_lane_context_requested.connect(
+            lambda identity, at: self._guard(lambda: self._drum_lane_menu(identity, at)))
+        self.timeline.drum_pitch_requested.connect(
+            lambda identity, pitch: self._guard(lambda: self._change_drum_pitch(identity, pitch)))
         self.chord_view = ChordView()
         self.chord_view.changed.connect(lambda segments: self._guard(lambda: self._set_chords(segments)))
         self.chord_view.cursor_requested.connect(lambda seconds: self._guard(lambda: self._seek_cursor(seconds)))
@@ -1555,6 +1561,50 @@ class ProjectWindow(QMainWindow):
         self._queue_visible()
 
     # -- note editing -----------------------------------------------------
+    def _move_drum_lane(self, identity: str, row: int) -> None:
+        lanes = lanes_for(self._require_transcribable())
+        source = next(i for i, lane in enumerate(lanes) if lane.id == identity)
+        lanes.insert(row, lanes.pop(source))
+        self._set_drum_lanes(lanes)
+
+    def _change_drum_pitch(self, identity: str, pitch: int) -> None:
+        lanes = lanes_for(self._require_transcribable())
+        self._set_drum_lanes([
+            replace(lane, pitch=pitch, name=drum_name(pitch))
+            if lane.id == identity and lane.pitch != pitch else lane for lane in lanes
+        ])
+
+    def _drum_lane_menu(self, identity: str, at) -> None:
+        menu = QMenu(self)
+        for label, below in (("Add lane above", False), ("Add lane below", True)):
+            action = menu.addAction(label)
+            action.setEnabled(len(lanes_for(self._require_transcribable())) < 128)
+            action.triggered.connect(
+                lambda checked=False, below=below: self._guard(lambda: self._insert_drum_lane(identity, below)))
+        self._popup(menu, at)
+
+    def _insert_drum_lane(self, identity: str, below: bool) -> None:
+        from uuid import uuid4
+        from core.adtof_drums import drum_class
+
+        lanes = lanes_for(self._require_transcribable())
+        if len(lanes) >= 128:
+            raise ValueError("Choose between 1 and 128 drum lanes")
+        used = {lane.pitch for lane in lanes}
+        pitch = next(value for value in (43, 50, 46, 51, 37, 39, 44, *range(128)) if value not in used)
+        source = None if pitch in {lane.source_pitch for lane in lanes} else pitch
+        row = next(i for i, lane in enumerate(lanes) if lane.id == identity) + int(below)
+        lane = DrumLane(uuid4().hex, drum_name(pitch), pitch, drum_class(pitch), source)
+        lanes.insert(row, lane)
+        self._set_drum_lanes(lanes)
+        self.timeline._sync_drum_scroll()
+        visible = self.timeline.drum_scroll.pageStep()
+        scroll = self.timeline.drum_scroll.value()
+        if row < scroll:
+            self.timeline.drum_scroll.setValue(row)
+        elif row >= scroll + visible:
+            self.timeline.drum_scroll.setValue(row - visible + 1)
+
     def _drum_lane_settings(self) -> None:
         track = self._require_transcribable()
         if track.role != "drums":

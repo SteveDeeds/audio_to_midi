@@ -10,9 +10,9 @@ from fractions import Fraction
 from math import log2
 
 import numpy as np
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QScrollBar, QToolTip, QWidget
+from PySide6.QtWidgets import QComboBox, QScrollBar, QToolTip, QWidget
 
 from audio_to_midi.domain import Note, Project, Track
 from audio_to_midi.drum_lanes import DEFAULT_LANES, drum_name, lanes_for
@@ -63,6 +63,21 @@ BEAT_COLORS = {
 }
 
 
+class _DrumChoice(QComboBox):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.view().window().installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched == self.view().window() and event.type() == QEvent.Type.Hide:
+            self.hide()
+        return super().eventFilter(watched, event)
+
+    def hidePopup(self) -> None:
+        super().hidePopup()
+        self.hide()
+
+
 class Timeline(QWidget):
     """In "notes" mode the lane holds onsets; in "mix" mode it holds detected beats."""
 
@@ -78,6 +93,9 @@ class Timeline(QWidget):
     cursor_requested = Signal(float)
     zoom_requested = Signal(int)
     overview_requested = Signal(float)
+    drum_lane_moved = Signal(str, int)
+    drum_lane_context_requested = Signal(str, QPoint)
+    drum_pitch_requested = Signal(str, int)
 
     KEYS = TimeAxis.LEFT
     OVERVIEW_TOP = 22
@@ -86,6 +104,7 @@ class Timeline(QWidget):
     ROLL_TOP = LANE_TOP + AMPLITUDE_HEIGHT
     FOOTER = 16
     EDGE = 6
+    DRUM_ROW_HEIGHT = 20
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -126,9 +145,19 @@ class Timeline(QWidget):
         self._lane_cache_key = None
         self._lane_cache = []
         self._cqt_cursor: QPointF | None = None
+        self._hovered_lane: str | None = None
+        self._choice_lane: str | None = None
+        self.drum_choice = _DrumChoice(self)
+        self.drum_choice.setMaxVisibleItems(16)
+        self.drum_choice.hide()
+        self.drum_choice.activated.connect(self._choose_drum_pitch)
 
     # Geometry -------------------------------------------------------------
     def set_role(self, role: str | None) -> None:
+        self.drum_choice.hidePopup()
+        self._choice_lane = None
+        self._hovered_lane = None
+        self._drag = None
         self.low, self.high = PITCH_RANGES.get(role, (36, 96))
         self.setMinimumHeight(self.ROLL_TOP + 216 if role == "drums" else 160 + self.AMPLITUDE_HEIGHT)
 
@@ -199,9 +228,37 @@ class Timeline(QWidget):
         return (self.ROLL_TOP + self._roll_bottom()) / 2 if self.drums else self.ROLL_TOP
 
     def _row_height(self) -> float:
-        rows = len(self._lanes()) if self.drums else self.high - self.low + 1
-        height = (self._roll_bottom() - self._rows_top()) / rows
-        return max(20, height) if self.drums else height
+        if self.drums:
+            return self.DRUM_ROW_HEIGHT
+        return (self._roll_bottom() - self._rows_top()) / (self.high - self.low + 1)
+
+    def _drum_header(self, x: float, y: float):
+        if not self.drums or not 0 <= x < self.KEYS or not self._rows_top() <= y < self._roll_bottom():
+            return None
+        row = int((y - self._rows_top()) // self._row_height()) + self.drum_scroll.value()
+        lanes = self._lanes()
+        return lanes[row] if row < len(lanes) else None
+
+    def _show_drum_choice(self, identity: str) -> None:
+        lane = next(lane for lane in self._lanes() if lane.id == identity)
+        used = {other.pitch for other in self._lanes() if other.id != identity}
+        self._choice_lane = identity
+        self.drum_choice.clear()
+        for pitch in range(128):
+            if pitch not in used:
+                self.drum_choice.addItem(f"{pitch} - {drum_name(pitch)}", pitch)
+        self.drum_choice.setCurrentIndex(self.drum_choice.findData(lane.pitch))
+        self.drum_choice.setGeometry(0, round(self._y(lane.pitch)), self.KEYS, self.DRUM_ROW_HEIGHT)
+        self.drum_choice.setToolTip("Remaps existing and future hits. Undo/Redo supported.")
+        self.drum_choice.show()
+        self.drum_choice.showPopup()
+
+    def _choose_drum_pitch(self, index: int) -> None:
+        identity = self._choice_lane
+        pitch = self.drum_choice.itemData(index)
+        self.drum_choice.hidePopup()
+        if identity is not None:
+            self.drum_pitch_requested.emit(identity, pitch)
 
     def _lanes(self):
         track = self.track
@@ -497,8 +554,25 @@ class Timeline(QWidget):
             painter.setPen(QColor(150, 165, 195, 90))
             painter.drawLine(0, round(y), width, round(y))
             painter.setPen(QColor("#20242c"))
-            painter.drawText(QRectF(3, y, self.KEYS - 5, height), Qt.AlignmentFlag.AlignVCenter,
-                             f"{definition.pitch}: {definition.name}")
+            hovered = definition.id == self._hovered_lane
+            text_width = self.KEYS - (19 if hovered else 5)
+            text = painter.fontMetrics().elidedText(
+                f"{definition.pitch}: {definition.name}", Qt.TextElideMode.ElideRight, text_width)
+            painter.drawText(QRectF(3, y, text_width, height), Qt.AlignmentFlag.AlignVCenter, text)
+            if hovered:
+                cx, cy = self.KEYS - 10, y + height / 2
+                painter.setBrush(QColor("#20242c"))
+                painter.drawPolygon(QPolygonF([
+                    QPointF(cx - 3, cy - 2), QPointF(cx + 3, cy - 2), QPointF(cx, cy + 2),
+                ]))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+        drag = self._drag
+        if drag and drag["kind"] == "lane" and drag["moved"]:
+            source = next(i for i, lane in enumerate(self._lanes()) if lane.id == drag["id"])
+            boundary = drag["target"] + (drag["target"] >= source)
+            y = top + (boundary - self.drum_scroll.value()) * height
+            painter.setPen(QPen(QColor(self.theme.accent), 2))
+            painter.drawLine(QPointF(0, y), QPointF(width, y))
         painter.restore()
 
     def _paint_beats(self, painter: QPainter) -> None:
@@ -596,7 +670,11 @@ class Timeline(QWidget):
 
     # Interaction ----------------------------------------------------------
     def _in_roll(self, x: float, y: float) -> bool:
-        return x >= self.KEYS and self._rows_top() <= y < self._roll_bottom()
+        bottom = self._roll_bottom()
+        if self.drums:
+            bottom = min(bottom, self._rows_top() + (
+                len(self._lanes()) - self.drum_scroll.value()) * self._row_height())
+        return x >= self.KEYS and self._rows_top() <= y < bottom
 
     def _global(self, event) -> QPoint:
         return event.globalPosition().toPoint()
@@ -630,8 +708,16 @@ class Timeline(QWidget):
         if not self.track:
             return
         if self.drums and x < self.KEYS and self._rows_top() <= y < self._roll_bottom():
+            lane = self._drum_header(x, y)
+            if lane is not None:
+                if right:
+                    self.drum_lane_context_requested.emit(lane.id, self._global(event))
+                else:
+                    self._drag = {"kind": "lane", "id": lane.id, "x": x, "y": y,
+                                  "target": self._lane(lane.pitch), "moved": False}
             return
-        if right and x >= self.KEYS and self.LANE_TOP <= y < self._roll_bottom():
+        if right and x >= self.KEYS and self.LANE_TOP <= y < self._roll_bottom() and (
+                y < self._rows_top() or self._in_roll(x, y)):
             note = self._hit(x, y)[0] if self._in_roll(x, y) else None
             if note is not None:
                 self.selected = note
@@ -682,9 +768,19 @@ class Timeline(QWidget):
     def mouseMoveEvent(self, event) -> None:
         x, y = event.position().x(), event.position().y()
         self._cqt_cursor = QPointF(x, y)
+        header = self._drum_header(x, y)
+        self._hovered_lane = header.id if header is not None else None
         self.update()
         drag = self._drag
         if drag:
+            if drag["kind"] == "lane":
+                if max(abs(x - drag["x"]), abs(y - drag["y"])) >= 4:
+                    drag["moved"] = True
+                if drag["moved"]:
+                    row = int((y - self._rows_top()) // self._row_height()) + self.drum_scroll.value()
+                    drag["target"] = max(0, min(len(self._lanes()) - 1, row))
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                return
             grid = self.project.grid
             if drag["kind"] == "move":
                 if not drag["moved"] and max(abs(x - drag["x"]), abs(y - drag["y"])) < 4:
@@ -709,7 +805,11 @@ class Timeline(QWidget):
             drag["end"] = max(minimum, grid.snap_end(self._raw_beat(x)))
             self.update()
             return
-        if self.KEYS <= x < self.width() and self.OVERVIEW_TOP <= y < self.LANE_TOP and self.overview_duration > 0:
+        if header is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._hover(None, event)
+            self.setToolTip(f"{header.pitch}: {header.name}\nClick to change drum; drag to reorder; right-click to add a lane.")
+        elif self.KEYS <= x < self.width() and self.OVERVIEW_TOP <= y < self.LANE_TOP and self.overview_duration > 0:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             self._hover(None, event)
         elif self._editable() and self._in_roll(x, y):
@@ -723,6 +823,7 @@ class Timeline(QWidget):
 
     def leaveEvent(self, event) -> None:
         self._cqt_cursor = None
+        self._hovered_lane = None
         self.update()
         super().leaveEvent(event)
 
@@ -741,7 +842,13 @@ class Timeline(QWidget):
         drag, self._drag = self._drag, None
         if not drag or event.button() != Qt.MouseButton.LeftButton:
             return
-        if drag["kind"] == "move":
+        if drag["kind"] == "lane":
+            self.unsetCursor()
+            if drag["moved"]:
+                self.drum_lane_moved.emit(drag["id"], drag["target"])
+            else:
+                self._show_drum_choice(drag["id"])
+        elif drag["kind"] == "move":
             note = drag["note"]
             if (drag["start"], drag["pitch"]) != (note.start, note.pitch):
                 self.note_moved.emit(note, drag["start"], drag["pitch"])
