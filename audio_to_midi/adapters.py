@@ -356,6 +356,11 @@ class TrackBackend:
         from audio_to_midi.evidence_providers import EvidencePolyTranscriber, InstrumentOnsetTranscriber
         if isinstance(provider, (EvidencePolyTranscriber, InstrumentOnsetTranscriber)):
             provider.report = report
+        if self.model == "precision_pitch":
+            provider.set_calibration(tuple(sorted(
+                (grid.beat_to_seconds(note.start), grid.beat_to_seconds(note.end), note.pitch)
+                for note in track.notes.authored
+            )))
         if not provider.prepare(t0, t1, self.role, self.model, should_cancel=cancelled):
             raise Cancelled()
         if cancelled():

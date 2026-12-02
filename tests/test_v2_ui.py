@@ -90,15 +90,12 @@ class EditorTests(unittest.TestCase):
         self.track.notes.generated = [Note("voice", F(0), F(2), 60)]
         self.window._sync_tracks()
 
-    def test_fcpe_models_are_selectable_with_controls_and_descriptions(self):
+    def test_model_and_vocal_tuning_controls_are_removed_but_confidence_remains(self):
         self.make_vocal()
-        for model in ("madmom_cnn_fcpe", "madmom_brnn_fcpe"):
-            index = self.window.models.findData(model)
-            self.assertGreaterEqual(index, 0)
-            self.window.models.setCurrentIndex(index)
-            self.assertEqual(self.track.model, model)
-            self.assertIn("FCPE", self.window.models.itemText(index))
-            self.assertIn("FCPE", self.window.models.itemData(index, Qt.ItemDataRole.ToolTipRole))
+        for name in ("models", "model_source", "vocal_controls", "vocal_panel"):
+            self.assertFalse(hasattr(self.window, name))
+        self.assertFalse(self.window.confidence_panel.isHidden())
+        self.assertEqual(self.window.confidence_slider.value(), 100)
         self.assertTrue(self.window.actions["detect_words"].isEnabled())
         self.assertTrue(self.window.actions["import_words"].isEnabled())
 
@@ -686,16 +683,21 @@ class EditorTests(unittest.TestCase):
             callbacks[0](None)
         analyze.assert_not_called()
 
-    def test_ranked_labels_and_explicit_mix_source_no_invented_slider(self):
+    def test_analysis_automatically_upgrades_old_pitched_model_without_changing_authored_notes(self):
         self.track.role, self.track.model = "piano", "yourmt3"
+        self.track.settings.update(inference_source="mix", decoder_parameters={"onset_threshold": .5})
+        self.track.notes.author(F(0), F(1), 60)
+        self.track.notes.detection_level = 37
+        authored = list(self.track.notes.authored)
         self.window._sync_tracks()
-        self.assertEqual([self.window.models.itemText(i) for i in range(3)],
-                         ["Piano HR", "YourMT3+", "Basic Pitch"])
-        self.assertEqual(self.window.models.currentData(), "yourmt3")
-        self.window.project.mix_path = str(self.wav)
-        self.window.model_source.setCurrentIndex(self.window.model_source.findData("mix"))
-        self.assertEqual(self.track.settings["inference_source"], "mix")
-        self.assertIn("velocity is not confidence", self.window.model_source.toolTip())
+        with patch("audio_to_midi.provision.missing", return_value=[]), \
+                patch.object(self.window, "_analyze_range"):
+            self.window._analyze(False)
+        self.assertEqual(self.track.model, "precision_pitch")
+        self.assertNotIn("inference_source", self.track.settings)
+        self.assertNotIn("decoder_parameters", self.track.settings)
+        self.assertEqual(self.track.notes.authored, authored)
+        self.assertEqual(self.track.notes.detection_level, 37)
 
     def test_edit_undo_redo_rejections_and_training(self):
         self.window._add_note(F(0), 60)
@@ -1118,25 +1120,14 @@ class EditorTests(unittest.TestCase):
         self.track.settings["madmom_license_acknowledged"] = True
         self.window._sync_tracks()
 
-    def test_neural_vocal_controls_are_compact_labeled_and_persisted(self):
+    def test_removing_vocal_controls_preserves_legacy_saved_parameters_and_notes(self):
         self.use_neural_vocals()
-        self.window.show()
-        self.app.processEvents()
-        self.assertFalse(self.window.vocal_panel.isHidden())
-        self.assertEqual(len(self.window.vocal_controls), 5)
-        for control in self.window.vocal_controls.values():
-            self.assertTrue(control.isEnabled())
-            self.assertTrue(control.toolTip())
-        self.assertGreaterEqual(self.window.vocal_panel.x(),
-                                self.window.models.x() + self.window.models.width())
-        snapshot = token(self.window.project, self.track)
+        self.track.settings["vocal_parameters"] = {"neural_threshold": .55}
         self.track.notes.generated = [Note("hidden", F(10), F(12), 60)]
-        self.window.vocal_controls["neural_threshold"].setValue(.55)
+        self.window._sync_tracks()
         self.assertEqual(self.track.settings["vocal_parameters"]["neural_threshold"], .55)
-        self.assertNotEqual(snapshot, token(self.window.project, self.track))
         self.assertEqual(self.track.notes.generated, [Note("hidden", F(10), F(12), 60)])
-        self.window.models.setCurrentText("pyin")
-        self.assertFalse(self.window.vocal_controls["neural_threshold"].isEnabled())
+        self.assertFalse(hasattr(self.window, "vocal_controls"))
 
     def test_neural_vocal_whole_track_analysis_is_disabled_and_rejected(self):
         self.use_neural_vocals()
@@ -1811,7 +1802,7 @@ class EditorTests(unittest.TestCase):
     def test_menu_bar_and_gating(self):
         window = self.window
         self.assertEqual([a.text().replace("&", "") for a in window.menuBar().actions()],
-                         ["File", "Edit", "View", "Model", "Help"])
+                         ["File", "Edit", "View", "Transcription", "Help"])
         self.assertEqual([window.tracks.itemText(i) for i in range(window.tracks.count())], ["bass"])
         for name in ("detect", "separate", "import_stems", "chords", "clear_pins"):
             self.assertFalse(window.actions[name].isEnabled(), name)
@@ -1999,8 +1990,7 @@ class EditorTests(unittest.TestCase):
         from PySide6.QtWidgets import QMenu
 
         menus = [m for m in action.associatedObjects() if isinstance(m, QMenu)]
-        self.assertEqual([m.title() for m in menus], ["&Advanced"])
-        self.assertEqual(menus[0].menuAction().associatedObjects()[0].title(), "&Model")
+        self.assertEqual([m.title() for m in menus], ["&View"])
         runs = []
         window._run = lambda *args, **kwargs: runs.append(args)
         cqt = np.zeros((616, 20), dtype=np.float32)
@@ -2326,36 +2316,16 @@ class EditorTests(unittest.TestCase):
         self.assertIsNone(dialog.started)
         self.assertFalse(dialog.timer.isActive())
 
-    def test_chords_model_box_lists_chord_recognizers_in_sync_with_menu(self):
+    def test_chords_view_does_not_offer_model_selection(self):
         from PySide6.QtCore import QSettings
 
         window = self.window
         window.settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
         self._mix_only(seconds=2.0)
         window.tracks.setCurrentIndex(window.tracks.findData("__chords__"))
-        self.assertTrue(window.models.isEnabled())
-        self.assertEqual([window.models.itemText(i) for i in range(window.models.count())],
-                         ["Built-in templates", "BTC transformer (deep learning)"])
-        self.assertEqual(window.models.currentData(), "template")
-        with patch.object(window, "_detect_chords") as detect:
-            window.models.setCurrentIndex(window.models.findData("btc"))
-            self.app.processEvents()
-            self.assertEqual(detect.call_count, 1)
-            self.assertIn("BTC", window.status.text())
-            self.assertNotIn("Detecting chords", window.status.text())
-            self.assertTrue(window.actions["chord_btc"].isChecked())
-            self.assertEqual(window.chord_model, "btc")
-            self.assertEqual(window.settings.value("chords/model"), "btc")
-            window.actions["chord_template"].trigger()
-            self.app.processEvents()
-            self.assertEqual(detect.call_count, 2)
-        self.assertEqual(window.models.currentData(), "template")
-        self.assertEqual(window.settings.value("chords/model"), "template")
-        window.project.mix_path = None
-        with patch.object(window, "_detect_chords") as detect:
-            window.actions["chord_btc"].trigger()
-            self.app.processEvents()
-        detect.assert_not_called()  # no mix: nothing to detect yet
+        self.assertFalse(hasattr(window, "models"))
+        self.assertNotIn("chord_btc", window.actions)
+        self.assertEqual(window.chord_model, "template")
         self.wait_idle()
 
     def test_chords_view_edits_with_undo(self):
@@ -2467,7 +2437,7 @@ class EditorTests(unittest.TestCase):
         self.assertFalse(window.actions["zoom_in"].isEnabled())
         self.assertTrue(window.actions["zoom_out"].isEnabled())
 
-    def test_chord_recognizer_option_downloads_btc_and_routes_detection(self):
+    def test_legacy_chord_preference_downloads_btc_and_routes_detection(self):
         from PySide6.QtCore import QSettings
         from audio_to_midi import provision
 
@@ -2475,13 +2445,9 @@ class EditorTests(unittest.TestCase):
         window.settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
         self._mix_only(seconds=2.0)
         self.assertEqual(window.chord_model, "template")
-        with patch.object(window, "_detect_chords") as detect:
-            window.actions["chord_btc"].trigger()
-            self.app.processEvents()
-        detect.assert_called_once()
+        window.settings.setValue("chords/model", "btc")
         self.assertEqual(window.chord_model, "btc")
         self.assertEqual(window.settings.value("chords/model"), "btc")
-        self.assertFalse(window.actions["chord_template"].isChecked())
 
         with patch.object(provision, "missing", return_value=["BTC chord weights (~12 MB)"]), \
                 patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as asked, \
@@ -3322,7 +3288,7 @@ class EditorTests(unittest.TestCase):
         other = add_stem(self.window.project, self.wav, "other")
         self.window._sync_tracks()
         self.window.tracks.setCurrentIndex(self.window.tracks.findData(other.id))
-        self.assertEqual(self.window.models.currentData(), "basic_pitch")
+        self.assertEqual(other.model, "basic_pitch")
         self.assertTrue(self.window.actions["analyze"].isEnabled())
         self.assertTrue(self.window.actions["analyze_all"].isEnabled())
         self.assertFalse(self.window.confidence_panel.isHidden())

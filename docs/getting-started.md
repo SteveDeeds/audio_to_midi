@@ -231,23 +231,32 @@ track per role. All roles support transcription. `other` also supplies harmony c
 
 ## 5. Transcribe and correct notes
 
-Choose a stem in **Track** and its **Model** next to it:
+Choose a stem in **Track**. The app chooses its transcription method; there
+are no model/source selectors or low-level vocal tuning controls. Use the
+**AI notes: None -- All** confidence slider to control which proposals are shown.
 
-| Role | Models, in ranked order |
-|---|---|
-| Bass | madmom CNN + CREPE full; Piano HR; madmom offline BRNN + CREPE full |
-| Guitar | Basic Pitch; YourMT3+; madmom CNN + CREPE full |
-| Piano | Piano HR; YourMT3+; Basic Pitch |
-| Drums | ADTOF; YourMT3+ |
-| Other | Basic Pitch; YourMT3+; Piano HR |
-| Vocals (unchanged, not bake-off ranked) | `pyin`, `crepe_full`, `crepe_tiny`, `madmom_cnn`, `madmom_brnn` |
+Bass, piano and guitar automatically use strict Basic Pitch candidates
+(onset 0.7, frame 0.45) with spectral dictionary support, following the tested
+precision-first route. The dictionary learns from authored/confirmed notes at
+their actual MIDI pitches, never from unreviewed generated proposals. Add or
+confirm complete notes, including chord voices where applicable, to teach the
+instrument's sound. Before any eligible reviews, generic harmonic atoms provide
+the explicit control. There is no bass octave compensation or automatic MIDI
+transposition.
 
-MR-MT3 is not offered. Basic Pitch replaces the effectively tied MR-MT3 piano
-choice; drums have only two ranked choices. Bass Piano HR is filtered to MIDI
-28-67. The instrumental madmom combinations use range-limited CREPE-full pitch
-(bass 32.71-420 Hz; guitar 75-1400 Hz) and either CNN onsets or the offline
-bidirectional RNN detector. They do **not** use the vocal syllable pipeline.
-They retain the existing onset-grid editing, feedback and duration policies.
+The app refits after reviewed note changes, including undo, while retaining
+reusable neural evidence and preserving authored notes. Unlike the controlled
+benchmark's four fully reviewed bars, interactive calibration uses the notes
+the user has actually authored/confirmed; incomplete chord reviews can give
+less reliable templates. The tested per-instrument support cutoffs remain fixed.
+Spectral support indicates a sounding pitch, not proof of a fresh attack;
+this integration does not add a sidechain-compression or Demucs-dropout decoder.
+
+New drums, vocals and other tracks retain their automatic ADTOF, pYIN and Basic
+Pitch defaults. Saved legacy backend settings remain readable. Bass/piano/guitar
+switch to the new route on their next GUI analysis, retaining authored notes and
+the confidence position; previously generated notes are replaced only as the
+requested analysis regions publish. CLI backend options remain for reproducibility.
 
 ### YourMT3+ background results and provenance
 
@@ -260,7 +269,7 @@ track's job; changing/opening projects or importing a new mix cancels all jobs.
 Publication tokens reject results after audio, grid, model, source or edits change.
 Esc/Cancel also terminates the inference subprocess, including during loading.
 
-Choose **Stem-derived** or **Full-mix-derived** beside the YourMT3+ selector.
+Legacy projects and the CLI can retain **Stem-derived** or **Full-mix-derived** YourMT3+ output.
 Both outputs are cached separately; no source is silently substituted.
 Full-mix evidence retains all decoded instruments; piano/guitar track proposals
 select GM program families 0-7/24-31, and drums select drum flags. Stem-derived
@@ -300,7 +309,8 @@ these inference archives, not treated as reusable neural evidence.
 
 The **AI notes: None -- All** slider filters existing predictions using their
 model-specific evidence scores; it does not change decoder thresholds or rerun
-inference. The existing vocal parameter controls still work. The backend
+inference. Saved legacy vocal parameters remain readable, but their UI controls
+have been removed. The backend
 `decoder_parameters` API supports native onset/frame thresholds for Basic
 Pitch/Piano HR, onset/voicing thresholds for instrumental madmom, novelty
 thresholds for ADTOF, and voicing thresholds for legacy CREPE/pYIN. These are
@@ -316,8 +326,7 @@ tokens. Decode returns MIDI notes/programs/drum flags/velocities, not note
 probabilities. Retaining autoregressive token scores and defining a defensible
 token-to-note confidence would require a materially different interface and
 semantics. Velocity is never used as confidence. Threshold requests for this
-backend are explicitly rejected. The source selector tooltip explains this
-limitation. YourMT3+ notes have unknown confidence: they appear at **All** and
+backend are explicitly rejected. YourMT3+ notes have unknown confidence: they appear at **All** and
 are hidden at lower slider positions, without treating velocity as confidence.
 
 Validation covers the app's model choices/project schema, worker cancellation
@@ -350,6 +359,8 @@ is saved per track and supports Undo/Redo.
 Evidence scores are model-specific, not calibrated probabilities: Basic Pitch
 uses its note activation, Piano-HR uses pitch-frame activation (not key velocity),
 drums use hit strength, and monophonic models use pitch-frame agreement.
+The automatic dictionary route uses normalized pitch support over the first
+200 ms of each candidate, not note velocity or a calibrated probability.
 Older saved detections have unknown scores and appear only at **All**; analyze
 again to obtain scores. **All** includes the detector's returned candidates,
 not notes excluded by its internal decoder thresholds or pitch range.
@@ -358,9 +369,9 @@ versions cannot read new saves.
 
 ### Running detection
 
-With **Model > Reanalyze after edits** checked (the default), the visible bars
+With **Transcription > Reanalyze after edits** checked (the default), the visible bars
 are analyzed first, then nearby undisplayed bars and the rest of the active
-track in the background. **Model > Analyze visible bars** only processes the
+track in the background. **Transcription > Analyze visible bars** only processes the
 displayed range; **Analyze whole track** also starts with the visible range.
 The first visible chunk is one meter beat, then chunks finish the current bar
 and continue one bar at a time. Notes appear after each completed chunk rather
@@ -428,7 +439,7 @@ without confirming merely by opening it.
 
 ### Local feedback collection
 
-**Model > Advanced > Capture local edit feedback** is enabled by default.
+**Transcription > Feedback > Capture local edit feedback** is enabled by default.
 Confirmations, additions, deletions, pitch/timing/velocity/lyric edits, splits,
 joins, rests, onset edits, clears and Undo/Redo are recorded immediately, even
 before the project has been saved. In the staff view, use the note's context
@@ -479,29 +490,10 @@ confidence. Notes you draw start at 100.
 
 ### Syllable-aware vocals
 
-On a **vocals** track, choose **madmom_cnn** or **madmom_brnn**. These combine
-the reviewed neural onset models with CREPE full pitch. Existing `pyin` and
-CREPE choices are unchanged. Five compact controls sit immediately right of
-the model selector; hover over a label or value for its description. They are
-enabled for the neural vocal models and saved per track.
-
-**madmom_cnn_fcpe** and **madmom_brnn_fcpe** use the same respective attack
-detectors with **FCPE** instead of CREPE full for pitch. FCPE is a separate,
-singing-oriented pitch model, installed on first use (`torchfcpe==0.0.4`,
-including bundled weights; MIT project license). It runs locally on CPU or
-CUDA in interruptible batches; unvoiced frames are not interpolated into
-invented pitches. The existing defaults are unchanged. These combinations
-still use MADMoM's **non-commercial** onset weights; FCPE does not remove
-that restriction. Compare the options on your own stem rather than assuming
-one always wins, especially with harmony vocals or separation bleed.
-
-| Control | Starting value | Useful tuning range | Effect |
-|---|---|---|---|
-| Onset | 0.30 | 0.20-0.60 | Lower finds weaker syllable attacks. |
-| Voice | -35 dB | -45 to -25 dB | Reject quiet regions relative to this visible crop. |
-| Spacing | 0.12 s | 0.10-0.16 s | Suppress closely spaced attack duplicates. |
-| Slur hold | 0.09 s | 0.06-0.12 s | Require pitch changes to persist; lower accepts shorter slur notes. |
-| Min split | 0.08 s | 0.05-0.10 s | Minimum proposed split interval before articulation shortening. |
+New vocal tracks use pYIN automatically. Saved projects using MADMoM + CREPE
+or FCPE retain their syllable-aware behavior and saved parameters; model and
+tuning selectors are no longer exposed. MADMoM's non-commercial checkpoint
+terms still require acknowledgement when applicable.
 
 Separate syllables, including repeats of the same pitch, leave **half the
 selected grid cell** between notes. Pitch changes within one syllable have
@@ -513,7 +505,7 @@ nearby proposals; use a finer grid if syllables or slur notes disappear.
 
 These models analyze and replace notes/onset markers **only in the displayed
 bars**. Moving or zooming the view cancels pending work and prevents an old
-window's result being published. Changing controls reuses that crop's neural
+window's result being published. Saved settings reuse that crop's neural
 evidence, without updating hidden notes. Existing notes that cross a window
 edge keep their outside fragments; those protected edges are not rewritten to
 force an articulation gap. Whole-track analysis is disabled for these models.
@@ -525,21 +517,21 @@ Velocity uses the visible crop's RMS energy rather than whole-stem harmonic
 power. Direct onset additions/removals and corrected held notes still guide
 boundaries, and authored notes remain protected. Legacy learned onset-feature
 profiles are retained for legacy models, but are not used/imported by these
-neural models; their Onset control sets acceptance instead.
+neural models; their saved neural threshold sets acceptance instead.
 
 #### Local lyrics and word timing
 
 Pitch, musical attacks, and words are separate evidence. MADMoM proposes
 acoustic attacks, not linguistic syllables. The optional **Whisper + stable-ts**
 workflow recognizes words or aligns a supplied UTF-8 lyric file to a vocal
-stem. In the main app, select a vocals track and choose **Model > Detect vocal
-words...**, then **small.en** (more accurate, slower) or **base.en** (smaller).
+stem. In the main app, select a vocals track and choose **Transcription > Detect vocal
+words...**. The app automatically uses **small.en**.
 This processes the full vocal stem in the background, independently of the
 selected pitch/attack model. Optional packages and weights install/download on
 first use after confirmation. **Cancel analysis** discards unfinished results;
 cancellation is checked between Whisper windows, not during a model download.
 
-To use existing results, choose **Model > Import vocal word timings...** and
+To use existing results, choose **Transcription > Import vocal word timings...** and
 select a JSON file produced by the command below. If it contains both analyses,
 choose **Detected words** for actual recognition, or explicitly choose
 **Supplied lyrics (alignment only)**. The source audio checksum must match the
@@ -946,9 +938,9 @@ chroma, and bar/beat lines run through every lane.
   chords can still win. Set or correct the key with **Edit...**, then rerun
   **Detect chords** to apply it to the chord proposals. The built-in detector
   is a baseline, not a definitive transcription.
-- **Model > Chord recognizer** (or the **Model** box when the Chords track is
-  selected) chooses the detector used by **Detect chords**:
-  **Built-in templates** (default) or **BTC transformer (deep learning)**, the
+- **Detect chords** uses **Built-in templates** by default, with no model
+  selector. Existing installations with a saved BTC preference retain
+  **BTC transformer (deep learning)**, the
   MIT-licensed Bi-directional Transformer for Chord recognition (Park et al.,
   ISMIR 2019) trained on lead sheets with a 170-chord vocabulary. BTC is much
   steadier from beat to beat and works well on the full mix, so it does not
@@ -963,7 +955,7 @@ chroma, and bar/beat lines run through every lane.
   in A minor). Changing the key respells existing chords without redetecting,
   and MusicXML export writes the matching key signature. Detected keys use the
   simpler enharmonic (`Db`, not `C#`).
-- **Model > Advanced > Show key CQT...** plots seven bins per half step (84
+- **View > Show key CQT...** plots seven bins per half step (84
   bins per octave), folded over octaves, as overlaid traces: Low (A0-B2), Mid
   (C3-B4), High (C5-C8) and All. Bins are 14.3 cents apart; note labels mark
   concert pitch, with three bins on either side (up to +/-42.9 cents), so
@@ -1099,7 +1091,7 @@ The setting is remembered.
 | The count is at double or half speed | Pin two downbeats several bars apart; the count follows your pins. |
 | Tapping did not count bars | Tap the first beat of each bar (not every beat), for at least four bars, in a section with clear drums or bass. Or pin downbeats by hand. |
 | Clicks drift late in the song | Pin another downbeat near the drift; the tempo map follows it. |
-| No notes appear | Check the model selector and the status bar for errors. `other` never produces notes. |
+| No notes appear | Check the AI notes slider, then Transcription > Analyze visible bars and the status bar for errors. |
 | Model install fails | First-use installs need an internet connection and write access to the app's Python environment (use a virtual environment rather than a system-wide Python). ADTOF also needs `git`. Or pre-install with `.\install.ps1 -Models`. For a base-only trial, use vocals with `pyin`. |
 | Notes sound late with a MIDI device | Run **MIDI sync test** in **File > Playback settings** and raise the latency. |
 | Reopening reports missing media | Restore referenced files to their expected locations; projects do not embed the original mix. |

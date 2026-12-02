@@ -607,6 +607,7 @@ class WorkflowTests(unittest.TestCase):
             def block_notes(self, a, b, *args):
                 return [BlockNote(60, b, .8, a == .5, .9)]
         track = app.add_stem(self.project, self.wav, "piano")
+        track.model = "piano_hr"
         backend = TrackBackend.create(track, self.project)
         backend.provider = Poly()
         result = backend.predict(track, F(0), F(4), lambda: False)

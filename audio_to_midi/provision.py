@@ -52,6 +52,7 @@ FEATURES: dict[str, list[tuple[str, list[str]]]] = {
     "lyrics": [("stable_whisper", ["stable-ts>=2.19,<3"])],
 }
 LABELS = {
+    "precision_pitch": "Automatic note transcription",
     "crepe_tiny": "CREPE", "crepe_full": "CREPE", "basic_pitch": "Basic Pitch", "piano_hr": "Piano-HR",
     "adtof": "ADTOF", "demucs": "Demucs", "btc": "BTC chord model",
     "madmom_cnn": "MADMoM CNN vocals", "madmom_brnn": "MADMoM BRNN vocals",
@@ -69,6 +70,8 @@ def _installed(module: str) -> bool:
 
 
 def _requirements(feature: str) -> list[tuple[str, list[str]]]:
+    if feature == "precision_pitch":
+        feature = "basic_pitch"
     if feature not in FEATURES:
         raise ValueError(f"Unknown model feature: {feature!r}")
     return FEATURES[feature]

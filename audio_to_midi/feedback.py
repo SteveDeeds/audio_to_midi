@@ -67,7 +67,8 @@ class FeedbackJournal:
                    "audio_to_midi/domain.py", "audio_to_midi/drum_features.py",
                    "audio_to_midi/drum_fingerprints.py", "audio_to_midi/velocity.py", "core/adtof_drums.py",
                    "audio_to_midi/adapters.py", "audio_to_midi/model_evidence.py",
-                   "core/poly_pitch.py", "core/mono_pitch.py")
+                   "audio_to_midi/evidence_providers.py", "audio_to_midi/model_choices.py",
+                   "core/poly_pitch.py", "core/mono_pitch.py", "core/spectral_support.py")
         self.code_sha256 = hashlib.sha256(b"".join(
             root.joinpath(*name.split("/")).read_bytes() for name in sources)).hexdigest()
 

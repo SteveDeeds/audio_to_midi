@@ -102,6 +102,9 @@ def identity(project: Project, track: Track) -> str:
         **({"drum_fingerprint_policy": 1} if track.role == "drums" and track.model == "adtof" else {}),
         **({"vocal_boundary_policy": 1} if track.role == "vocals" else {}),
         **({"vocal_syllable_policy": 1} if track.model in VOCAL_MODELS else {}),
+        **({"precision_pitch_policy": 1,
+            "calibration": [(str(n.start), str(n.end), n.pitch) for n in track.notes.authored]}
+           if track.model == "precision_pitch" else {}),
     }, sort_keys=True).encode()).hexdigest()
 
 
