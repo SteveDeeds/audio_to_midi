@@ -23,7 +23,7 @@ from .song_feedback import CORE_FEATURES, features
 
 SCHEMA = 1
 ACTIONS = frozenset({"confirm", "add", "reject", "edit", "split", "join", "rest",
-                     "onset", "clear", "undo", "redo"})
+                     "onset", "clear", "undo", "redo", "drum_lanes"})
 
 
 class FeedbackError(RuntimeError):
@@ -64,7 +64,7 @@ class FeedbackJournal:
         self._audio_hashes = {}
         root = Path(__file__).resolve().parents[1]
         sources = ("audio_to_midi/feedback.py", "audio_to_midi/song_feedback.py", "audio_to_midi/ui.py",
-                   "audio_to_midi/domain.py", "audio_to_midi/drum_features.py",
+                   "audio_to_midi/domain.py", "audio_to_midi/drum_features.py", "audio_to_midi/drum_lanes.py",
                    "audio_to_midi/drum_fingerprints.py", "audio_to_midi/velocity.py", "core/adtof_drums.py",
                    "audio_to_midi/adapters.py", "audio_to_midi/model_evidence.py",
                    "core/poly_pitch.py", "core/mono_pitch.py")
@@ -109,7 +109,7 @@ class FeedbackJournal:
         try:
             settings = {k: track.settings[k] for k in (
                 "decoder_parameters", "inference_source", "feature_schema", "polyphony",
-                "stable_pitch_changes", "vocal_parameters") if k in track.settings}
+                "stable_pitch_changes", "vocal_parameters", "drum_lanes") if k in track.settings}
             identity = dict(audio=self._audio(track.audio_path), role=track.role,
                             model=track.model, settings=settings, grid=asdict(project.grid),
                             mix=self._audio(project.mix_path) if project.mix_path else None)
@@ -169,6 +169,9 @@ class FeedbackJournal:
                 region=[str(v) for v in region] if region else None,
                 detection_level=track.notes.detection_level,
             )
+            if action == "drum_lanes":
+                payload["drum_lanes_before"] = context["identity"]["settings"].get("drum_lanes")
+                payload["drum_lanes_after"] = track.settings.get("drum_lanes")
             with closing(self._connect()) as connection, connection:
                 connection.execute("INSERT INTO events(event_id,project_id,track_id,payload) VALUES(?,?,?,?)",
                                    (event_id, project.id, track.id, _json(payload)))

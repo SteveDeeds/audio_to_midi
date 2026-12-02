@@ -382,6 +382,12 @@ class Track:
         if type(self.settings) is not dict or type(self.training) is not list:
             raise ValueError("settings must be a dict and training a list")
         input_source(self)
+        if "drum_lanes" in self.settings:
+            from .drum_lanes import read_lanes
+
+            if self.role != "drums":
+                raise ValueError("Drum lanes belong on a drums track")
+            read_lanes(self.settings["drum_lanes"])
         if "vocal_parameters" in self.settings:
             VocalParameters.from_dict(self.settings["vocal_parameters"])
         if "vocal_words" in self.settings:

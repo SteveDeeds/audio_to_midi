@@ -45,6 +45,12 @@ class DrumFingerprintTests(unittest.TestCase):
                                   for index in range(4) for pitch in (43, 38, 62)})
         with patch.object(bank.features, "extract", side_effect=AssertionError("Unnecessary feature recomputation")):
             self.assertEqual(bank.suggest(positive, lambda: None), learned)
+            with patch.object(bank.families[2].scaler, "transform",
+                              wraps=bank.families[2].scaler.transform) as transform:
+                remapped = bank.suggest({(F(1, 2), 80)}, lambda: None, {80: 2})
+            self.assertTrue(transform.called, "Remapped MIDI 80 must still use the tom acoustic family")
+            self.assertEqual({(bank.beat(hit.time), hit.midi) for hit in remapped},
+                             {(F(1, 2) + 2 * index, 80) for index in range(4)})
         self.assertFalse(bank.suggest(set(), lambda: None))
         self.assertEqual(bank.suggest(positive, lambda: None), learned)
 

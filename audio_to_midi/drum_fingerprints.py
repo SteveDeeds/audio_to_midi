@@ -107,14 +107,16 @@ class DrumFingerprints:
             activations.append(self.activations[max(0, frame - 2):min(len(self.activations), frame + 3)].max(axis=0))
         return np.c_[acoustic, np.asarray(activations).reshape(-1, 5)]
 
-    def suggest(self, positives: set[tuple[Fraction, int]], check: Callable[[], None]) -> tuple[DrumHit, ...]:
-        signature = tuple(sorted(positives))
+    def suggest(self, positives: set[tuple[Fraction, int]], check: Callable[[], None],
+                families: dict[int, int | None] | None = None) -> tuple[DrumHit, ...]:
+        families = {} if families is None else families
+        signature = (tuple(sorted(positives)), tuple(sorted(families.items())))
         check()
         if signature == self._signature:
             return self._suggestions
         proposals = {}
         with threadpool_limits(limits=1):
-            for beat, pitch in signature:
+            for beat, pitch in signature[0]:
                 check()
                 if not isinstance(beat, Fraction) or type(pitch) is not int or not 0 <= pitch <= 127:
                     raise ValueError("Invalid positive drum fingerprint label")
@@ -125,7 +127,7 @@ class DrumFingerprints:
                     if beat not in self.samples:
                         self.samples[beat] = self._extract([self.grid.beat_to_seconds(beat)], check)[0]
                     sample = self.samples[beat]
-                family = self.families.get(drum_class(pitch))
+                family = self.families.get(families[pitch] if pitch in families else drum_class(pitch))
                 if family is None:
                     continue
                 transformed = family.scaler.transform(sample[None, family.columns])

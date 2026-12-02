@@ -8,13 +8,102 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QVBoxLayout, QWidget,
 )
 
 from audio_to_midi.adapters import normalize_key
 from audio_to_midi.notation import bar_and_beat, beat_length, format_number, pitch_name
 from audio_to_midi.timebase import beat_bpm, quarter_bpm
 from audio_to_midi.preview import tapping_calibration, tapping_offset
+from audio_to_midi.drum_lanes import DrumLane, drum_name, lanes_for, validate_lanes
+
+
+class DrumLanesDialog(QDialog):
+    def __init__(self, parent, track):
+        from uuid import uuid4
+
+        super().__init__(parent)
+        self.setWindowTitle("Drum lanes")
+        self.resize(690, 440)
+        self._lanes = lanes_for(track)
+        self._original = {lane.id: lane for lane in self._lanes}
+        self._new_id = lambda: uuid4().hex
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "Changing a MIDI output remaps existing and future hits, including corrections.\n"
+            "The sound's learning type stays unchanged. All changes support Undo/Redo.\n"
+            "ADTOF's starter Tom lane is broad tom evidence, not a fine tom classification.")
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Lane name", "MIDI output", "Learning type"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table)
+        self.add_button = QPushButton("Add lane")
+        self.add_button.clicked.connect(self._add)
+        layout.addWidget(self.add_button)
+        for lane in self._lanes:
+            self._append(lane)
+        layout.addWidget(_buttons(self, "Apply"))
+
+    def _append(self, lane):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        name = QLineEdit(lane.name)
+        name.setProperty("lane_id", lane.id)
+        self.table.setCellWidget(row, 0, name)
+        pitch = QComboBox()
+        for value in range(128):
+            pitch.addItem(f"{value} - {drum_name(value)}", value)
+        pitch.setCurrentIndex(lane.pitch)
+        self.table.setCellWidget(row, 1, pitch)
+        family = QComboBox()
+        family.addItem("Automatic (GM note)", "auto")
+        for index, label in enumerate(("Kick", "Snare", "Tom", "Hi-hat", "Cymbal")):
+            family.addItem(label, index)
+        family.addItem("Generic percussion", "generic")
+        if lane.id in self._original:
+            family.setCurrentIndex(family.findData(lane.family if lane.family is not None else "generic"))
+            family.setEnabled(False)
+            family.setToolTip("Preserved when remapping the output so the acoustic model keeps learning the same sound.")
+        self.table.setCellWidget(row, 2, family)
+        self.table.resizeColumnsToContents()
+        self.add_button.setEnabled(self.table.rowCount() < 128)
+
+    def _add(self):
+        used = {self.table.cellWidget(row, 1).currentData() for row in range(self.table.rowCount())}
+        pitch = next(value for value in (43, 50, 46, 51, 37, 39, 44, *range(128)) if value not in used)
+        self._append(DrumLane(self._new_id(), drum_name(pitch), pitch, None, None))
+        self.table.scrollToBottom()
+
+    def values(self):
+        from core.adtof_drums import drum_class
+
+        sources = {lane.source_pitch for lane in self._original.values()}
+        lanes = []
+        for row in range(self.table.rowCount()):
+            name = self.table.cellWidget(row, 0)
+            identity = name.property("lane_id")
+            pitch = int(self.table.cellWidget(row, 1).currentData())
+            original = self._original.get(identity)
+            if original is not None:
+                family, source = original.family, original.source_pitch
+            else:
+                choice = self.table.cellWidget(row, 2).currentData()
+                family = drum_class(pitch) if choice == "auto" else None if choice == "generic" else int(choice)
+                source = None if pitch in sources else pitch
+                sources.add(source)
+            lanes.append(DrumLane(identity, name.text().strip(), pitch, family, source))
+        validate_lanes(lanes)
+        return lanes
+
+    def accept(self):
+        try:
+            self.values()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Drum lanes", str(exc))
+            return
+        super().accept()
 
 
 def _buttons(dialog: QDialog, ok: str = "OK") -> QDialogButtonBox:
@@ -245,9 +334,7 @@ class NoteInfoDialog(QDialog):
     ``deleted`` is True when Delete was pressed.
     """
 
-    def __init__(self, parent, project, note, drums: bool = False):
-        from audio_to_midi.timeline import DRUM_LANES, drum_lane, drum_lane_pitch
-
+    def __init__(self, parent, project, note, drums: bool = False, track=None):
         super().__init__(parent)
         self.setWindowTitle("Note")
         self.note, self.drums, self.key = note, drums, project.key
@@ -265,14 +352,14 @@ class NoteInfoDialog(QDialog):
         self.length.setToolTip("Length in beats, e.g. 1, 1/2, 1 1/2")
         if drums:
             self.pitch = QComboBox()
-            for lane, (name, _) in enumerate(DRUM_LANES):
-                self.pitch.addItem(name, drum_lane_pitch(lane))
-            lane = drum_lane(note.pitch)
-            if lane is None:
-                self.pitch.addItem(f"Drum {note.pitch} (not an ADTOF lane)", note.pitch)
-                self.pitch.setCurrentIndex(self.pitch.count() - 1)
-            else:
-                self.pitch.setCurrentIndex(lane)
+            from audio_to_midi.drum_lanes import DEFAULT_LANES
+
+            lanes = lanes_for(track, (note.pitch,)) if track is not None else list(DEFAULT_LANES)
+            for lane in lanes:
+                self.pitch.addItem(f"{lane.name} ({lane.pitch})", lane.pitch)
+            if self.pitch.findData(note.pitch) < 0:
+                self.pitch.addItem(f"{drum_name(note.pitch)} ({note.pitch})", note.pitch)
+            self.pitch.setCurrentIndex(self.pitch.findData(note.pitch))
         else:
             self.pitch = QLineEdit(pitch_name(note.pitch, project.key))
             self.pitch.setToolTip("Note name or MIDI number, e.g. Eb4 or 63")
@@ -300,13 +387,10 @@ class NoteInfoDialog(QDialog):
 
     def pitch_value(self) -> int:
         from audio_to_midi.notation import parse_pitch
-        from audio_to_midi.timeline import drum_lane
 
         if not self.drums:
             return parse_pitch(self.pitch.text())
-        chosen = int(self.pitch.currentData())
-        # Keep the exact GM note (e.g. an open hi-hat, 46) while it stays in its lane.
-        return self.note.pitch if drum_lane(chosen) == drum_lane(self.note.pitch) else chosen
+        return int(self.pitch.currentData())
 
     def values(self) -> tuple[int, str, str, int, int]:
         return self.bar.value(), self.beat.text(), self.length.text(), self.pitch_value(), self.velocity.value()

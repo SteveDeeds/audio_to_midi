@@ -263,17 +263,20 @@ class TrackBackend:
         if t1 <= t0:
             raise ValueError("Requested interval has no audio.")
         if self.model == "yourmt3":
+            from audio_to_midi.drum_lanes import lanes_for, output_pitch
             from audio_to_midi.model_evidence import file_evidence
             from audio_to_midi.yourmt3 import select_notes
             source = "mix" if self._source == "mix" else f"stem:{self.role}"
             arrays = file_evidence(self._inference_path, source, "yourmt3", cancelled, report)
             rows = select_notes(arrays, self.role, self._source, self._decoder_parameters)
+            lanes = lanes_for(track) if self.role == "drums" else None
             notes = []
             for a, b, pitch, level, program, drum in rows:
                 beat = max(Fraction(0), grid.snap(grid.seconds_to_beat(float(a))))
                 if start <= beat < end:
                     stop = min(end, max(beat + grid.subdivision, grid.snap_end(grid.seconds_to_beat(float(b)))))
-                    notes.append(self._note(beat, stop, int(pitch), int(level)))
+                    midi = output_pitch(lanes, int(pitch)) if lanes is not None else int(pitch)
+                    notes.append(self._note(beat, stop, midi, int(level)))
             if cancelled():
                 raise Cancelled()
             return Prediction(start, end, tuple(notes), tuple(sorted({n.start for n in notes})))
@@ -292,6 +295,11 @@ class TrackBackend:
             return Prediction(start, end, tuple(notes), tuple(sorted({n.start for n in notes})))
         audio_start = min(end, max(start, grid.snap(grid.seconds_to_beat(t0))))
         if self.role == "drums":
+            from audio_to_midi.drum_lanes import lanes_for, output_pitch
+            from core.adtof_drums import CLASS_MIDI
+
+            lanes = lanes_for(track)
+            families = {lane.pitch: lane.family for lane in lanes}
             from audio_to_midi.model_evidence import file_evidence, threshold
             if not provider.ready:
                 arrays = file_evidence(self._path, f"stem:{self.role}", "adtof", cancelled, report)
@@ -307,15 +315,18 @@ class TrackBackend:
             self.provider = provider = fresh
             for label in track.training:
                 if label.get("domain") == "drum":
+                    family = families[int(label["pitch"])]
+                    if family is None:
+                        continue
                     provider.record_feedback(
                         float(label["start"]), float(label["end"]),
-                        int(label["pitch"]), bool(label["keep"]),
+                        CLASS_MIDI[family], bool(label["keep"]),
                     )
             from core.adtof_drums import drum_class
 
             if self._drum_levels is None:
                 self._drum_levels = velocity.DrumLevels(self.audio, self.sr)
-            hits = list(provider.hits())
+            hits = [replace(hit, midi=output_pitch(lanes, hit.midi)) for hit in provider.hits()]
             authored = {(note.start, note.pitch) for note in track.notes.authored}
             positives = {
                 (max(Fraction(0), grid.snap(grid.seconds_to_beat(float(label["start"])))), int(label["pitch"]))
@@ -335,12 +346,14 @@ class TrackBackend:
                 report("Applying positive drum fingerprints...")
                 existing = {(max(Fraction(0), grid.snap(grid.seconds_to_beat(hit.time))), hit.midi)
                             for hit in hits}
-                for hit in self._drum_fingerprints.suggest(positives, check):
+                for hit in self._drum_fingerprints.suggest(positives, check, families):
                     key = (self._drum_fingerprints.beat(hit.time), hit.midi)
                     if key not in existing:
                         hits.append(hit)
                         existing.add(key)
-            levels = self._drum_levels.velocities([(hit.time, drum_class(hit.midi)) for hit in hits])
+            levels = self._drum_levels.velocities([
+                (hit.time, families[hit.midi] if hit.midi in families else drum_class(hit.midi)) for hit in hits
+            ])
             notes = []
             for hit, level in zip(hits, levels):
                 beat = max(Fraction(0), grid.snap(grid.seconds_to_beat(hit.time)))

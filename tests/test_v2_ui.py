@@ -2780,14 +2780,99 @@ class EditorTests(unittest.TestCase):
         drums.notes.author(F(2), F(3), 46)
         window._refresh()
         open_hat = next(n for n in window._rows if n.pitch == 46)
-        self.assertTrue(note_summary(window.project, open_hat, drums=True).startswith("Hi-hat (46)"))
-        self.assertIs(timeline._hit(timeline._x(F(5, 2)), lane_y(1))[0], open_hat)
-        dialog = NoteInfoDialog(window, window.project, open_hat, drums=True)
-        self.assertEqual(dialog.pitch_value(), 46, "an open hi-hat keeps its GM note in the Hi-hat lane")
+        self.assertTrue(note_summary(window.project, open_hat, drums=True, track=drums).startswith("Open Hi-Hat (46)"))
+        timeline._sync_drum_scroll()
+        timeline.drum_scroll.setValue(timeline._lane(46))
+        open_y = timeline._y(46) + timeline._row_height() / 2
+        self.assertIs(timeline._hit(timeline._x(F(5, 2)), open_y)[0], open_hat)
+        self.assertNotEqual(timeline._lane(42), timeline._lane(46))
+        dialog = NoteInfoDialog(window, window.project, open_hat, drums=True, track=drums)
+        self.assertEqual(dialog.pitch_value(), 46, "opening Info preserves the exact drum pitch")
         dialog.pitch.setCurrentIndex(0)
         self.assertEqual(dialog.pitch_value(), 49)
         dialog.close()
         self.assertFalse(window.grab().toImage().isNull())
+
+    def test_drum_lane_remap_is_atomic_undoable_and_preserves_simultaneous_rejection(self):
+        from dataclasses import replace
+        from audio_to_midi.drum_lanes import lanes_for
+        from audio_to_midi.application import record_drum
+
+        window = self.window
+        drums = add_stem(window.project, self.wav, "drums")
+        drums.notes.generated = [Note("tom", F(0), F(1, 4), 47, confidence=.8),
+                                 Note("snare", F(0), F(1, 4), 38, confidence=.8)]
+        drums.notes.author(F(1), F(5, 4), 47)
+        record_drum(drums, window.project, F(1), F(5, 4), 47, True)
+        drums.notes.reject(F(0), F(1, 4), 47)
+        record_drum(drums, window.project, F(0), F(1, 4), 47, False)
+        window._sync_tracks()
+        window.tracks.setCurrentIndex(window.tracks.findData(drums.id))
+        stale = token(window.project, drums)
+        changed = [replace(lane, pitch=80, name="Floor tom") if lane.id == "tom" else lane
+                   for lane in lanes_for(drums)]
+        window._set_drum_lanes(changed)
+        self.assertEqual({note.pitch for note in drums.notes.resolved()}, {38, 80})
+        self.assertIn((F(0), F(1, 4), 80), drums.notes.rejections)
+        self.assertEqual({row["pitch"] for row in drums.training}, {80})
+        self.assertTrue(all(row["family"] == 2 for row in drums.training))
+        self.assertFalse(publish(window.project, stale, Prediction(F(0), F(1), (), ())))
+        self.assertEqual(window.feedback.events(window.project.id, drums.id)[-1]["action"], "drum_lanes")
+        window._undo()
+        self.assertNotIn("drum_lanes", drums.settings)
+        self.assertEqual({note.pitch for note in drums.notes.generated}, {38, 47})
+        self.assertIn((F(0), F(1, 4), 47), drums.notes.rejections)
+        window._redo()
+        self.assertEqual({note.pitch for note in drums.notes.generated}, {38, 80})
+        self.assertEqual({note.pitch for note in drums.notes.resolved()}, {38, 80})
+        before = window._edit_state(drums)
+        with patch.object(window.feedback, "record", side_effect=FeedbackError("disk full")):
+            with self.assertRaisesRegex(FeedbackError, "rolled back"):
+                window._set_drum_lanes([replace(lane, pitch=79) if lane.id == "tom" else lane for lane in changed])
+        self.assertEqual(window._edit_state(drums), before)
+        self.assertEqual({note.pitch for note in drums.notes.generated}, {38, 80})
+
+    def test_drum_lane_manager_adds_a_custom_output_and_scrolls_to_create_a_hit(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtTest import QTest
+        from audio_to_midi.dialogs import DrumLanesDialog, NoteInfoDialog
+        from audio_to_midi.drum_lanes import lanes_for
+
+        window, timeline = self.window, self.window.timeline
+        drums = add_stem(window.project, self.wav, "drums")
+        window._sync_tracks()
+        window.tracks.setCurrentIndex(window.tracks.findData(drums.id))
+        window.resize(1280, 900)
+        window.show()
+        self.app.processEvents()
+        self.assertTrue(window.actions["drum_lanes"].isEnabled())
+        dialog = DrumLanesDialog(window, drums)
+        self.assertEqual(dialog.table.rowCount(), 5)
+        dialog.add_button.click()
+        row = dialog.table.rowCount() - 1
+        dialog.table.cellWidget(row, 0).setText("Custom floor tom")
+        pitch = dialog.table.cellWidget(row, 1)
+        pitch.setCurrentIndex(pitch.findData(80))
+        family = dialog.table.cellWidget(row, 2)
+        family.setCurrentIndex(family.findData(2))
+        window._set_drum_lanes(dialog.values())
+        dialog.close()
+        self.assertEqual(lanes_for(drums)[-1].family, 2)
+        self.assertEqual(lanes_for(drums)[-1].pitch, 80)
+        timeline._sync_drum_scroll()
+        self.assertGreater(timeline.drum_scroll.maximum(), 0)
+        timeline.drum_scroll.setValue(timeline.drum_scroll.maximum())
+        y = timeline._y(80) + timeline._row_height() / 2
+        with patch.object(window, "_audition"):
+            QTest.mouseClick(timeline, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                             QPoint(round(timeline._x(F(1, 8))), round(y)))
+        self.assertEqual({note.pitch for note in drums.notes.authored}, {80})
+        self.assertTrue(any(row["domain"] == "drum" and row["family"] == 2 for row in drums.training))
+        info = NoteInfoDialog(window, window.project, drums.notes.authored[0], drums=True, track=drums)
+        self.assertEqual(info.pitch_value(), 80)
+        info.pitch.setCurrentIndex(info.pitch.findData(42))
+        self.assertEqual(info.pitch_value(), 42)
+        info.close()
 
     def test_builtin_preview_renders_notes_at_their_grid_time(self):
         from PySide6.QtCore import QSettings

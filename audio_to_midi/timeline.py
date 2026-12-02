@@ -1,6 +1,6 @@
 """Piano-roll timeline: beat/onset lane above a CQT-backed roll; positions are exact beats.
 
-Drum tracks swap the piano keys for ADTOF's five lanes under a half-height spectrum.
+Drum tracks use configurable, exact-pitch lanes under a half-height spectrum.
 """
 
 from __future__ import annotations
@@ -11,9 +11,10 @@ from fractions import Fraction
 import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QToolTip, QWidget
+from PySide6.QtWidgets import QScrollBar, QToolTip, QWidget
 
 from audio_to_midi.domain import Note, Project, Track
+from audio_to_midi.drum_lanes import DEFAULT_LANES, drum_name, lanes_for
 from audio_to_midi.vocal_words import note_key
 from audio_to_midi.notation import (
     bar_and_beat, beat_length, format_number, note_value, pitch_name, scale_pitch_classes,
@@ -21,33 +22,32 @@ from audio_to_midi.notation import (
 from audio_to_midi.spectrogram import HIGH_PITCH, LOW_PITCH, colorize
 from audio_to_midi.timebase import TimeAxis
 from audio_to_midi.view_theme import view_theme
-from core.adtof_drums import CLASS_MIDI, drum_class
 
 PITCH_RANGES = {
     "bass": (28, 67), "vocals": (45, 84), "piano": (21, 108),
     "guitar": (40, 88), "drums": (35, 81), "__mix__": (28, 96),
 }
 _BLACK_KEYS = {1, 3, 6, 8, 10}
-# ADTOF's five classes, top lane first; each lane adds notes at the class's GM pitch.
-DRUM_LANES = (("Cymbal", 4), ("Hi-hat", 3), ("Tom", 2), ("Snare", 1), ("Kick", 0))
+# Compatibility names for the five starters; runtime rows come from the track.
+DRUM_LANES = tuple((lane.name, lane.family) for lane in DEFAULT_LANES)
 
 
 def drum_lane(pitch: int) -> int | None:
-    """Lane index (0 = top) of a GM drum note, or None for kit pieces ADTOF does not model."""
-    kind = drum_class(pitch)
-    return None if kind is None else next(i for i, (_, k) in enumerate(DRUM_LANES) if k == kind)
+    """Index of an exact pitch in the five starter lanes."""
+    return next((i for i, lane in enumerate(DEFAULT_LANES) if lane.pitch == pitch), None)
 
 
 def drum_lane_pitch(lane: int) -> int:
-    return CLASS_MIDI[DRUM_LANES[lane][1]]
+    return DEFAULT_LANES[lane].pitch
 
 
-def note_summary(project: Project, note, drums: bool = False) -> str:
+def note_summary(project: Project, note, drums: bool = False, track=None) -> str:
     """One-line hover text: name, start bar and beat, and length."""
     grid = project.grid
     if drums:
-        lane = drum_lane(note.pitch)
-        name = f"{DRUM_LANES[lane][0]} ({note.pitch})" if lane is not None else f"Drum {note.pitch}"
+        lanes = lanes_for(track, (note.pitch,)) if track is not None else DEFAULT_LANES
+        label = next((lane.name for lane in lanes if lane.pitch == note.pitch), drum_name(note.pitch))
+        name = f"{label} ({note.pitch})"
     else:
         name = pitch_name(note.pitch, project.key)
     bar, beat = bar_and_beat(grid, note.start)
@@ -119,10 +119,16 @@ class Timeline(QWidget):
         self.playhead: float | None = None
         self.note_length = Fraction(1)
         self._drag = None
+        self.drum_scroll = QScrollBar(Qt.Orientation.Vertical, self)
+        self.drum_scroll.hide()
+        self.drum_scroll.valueChanged.connect(lambda _: self.update())
+        self._lane_cache_key = None
+        self._lane_cache = []
 
     # Geometry -------------------------------------------------------------
     def set_role(self, role: str | None) -> None:
         self.low, self.high = PITCH_RANGES.get(role, (36, 96))
+        self.setMinimumHeight(self.ROLL_TOP + 216 if role == "drums" else 160 + self.AMPLITUDE_HEIGHT)
 
     def shift_pitch(self, semitones: int) -> None:
         if self.drums:
@@ -191,8 +197,33 @@ class Timeline(QWidget):
         return (self.ROLL_TOP + self._roll_bottom()) / 2 if self.drums else self.ROLL_TOP
 
     def _row_height(self) -> float:
-        rows = len(DRUM_LANES) if self.drums else self.high - self.low + 1
-        return (self._roll_bottom() - self._rows_top()) / rows
+        rows = len(self._lanes()) if self.drums else self.high - self.low + 1
+        height = (self._roll_bottom() - self._rows_top()) / rows
+        return max(20, height) if self.drums else height
+
+    def _lanes(self):
+        track = self.track
+        key = (id(track), repr(track.settings.get("drum_lanes")), track.notes.generation,
+               id(track.notes.generated), len(track.notes.generated),
+               id(track.notes.authored), len(track.notes.authored), id(self.notes), len(self.notes))
+        if key != self._lane_cache_key:
+            self._lane_cache = lanes_for(track, (note.pitch for note in self.notes))
+            self._lane_cache_key = key
+        return self._lane_cache
+
+    def _lane(self, pitch):
+        return next((i for i, lane in enumerate(self._lanes()) if lane.pitch == pitch), None)
+
+    def _sync_drum_scroll(self):
+        if not self.drums:
+            self.drum_scroll.hide()
+            return
+        available = self._roll_bottom() - self._rows_top()
+        visible = max(1, int(available // self._row_height()))
+        self.drum_scroll.setRange(0, max(0, len(self._lanes()) - visible))
+        self.drum_scroll.setPageStep(visible)
+        self.drum_scroll.setGeometry(self.width() - 16, round(self._rows_top()), 16, round(available))
+        self.drum_scroll.setVisible(self.drum_scroll.maximum() > 0)
 
     def _span(self) -> tuple[float, float]:
         grid = self.project.grid
@@ -226,17 +257,22 @@ class Timeline(QWidget):
 
     def _y(self, pitch: int) -> float:
         if self.drums:
-            return self._rows_top() + (drum_lane(pitch) or 0) * self._row_height()
+            lane = self._lane(pitch)
+            if lane is None:
+                raise ValueError(f"No drum lane for MIDI note {pitch}")
+            return self._rows_top() + (lane - self.drum_scroll.value()) * self._row_height()
         return self.ROLL_TOP + (self.high - pitch) * self._row_height()
 
     def _pitch(self, y: float) -> int:
         row = int((y - self._rows_top()) // self._row_height())
         if self.drums:
-            return drum_lane_pitch(min(len(DRUM_LANES) - 1, max(0, row)))
+            row += self.drum_scroll.value()
+            lanes = self._lanes()
+            return lanes[min(len(lanes) - 1, max(0, row))].pitch
         return min(127, max(0, self.high - row))
 
     def _visible(self, note) -> bool:
-        return drum_lane(note.pitch) is not None if self.drums else self.low <= note.pitch <= self.high
+        return self._lane(note.pitch) is not None if self.drums else self.low <= note.pitch <= self.high
 
     def _note_rect(self, note, end=None) -> QRectF:
         stop = note.end if end is None else end
@@ -246,7 +282,7 @@ class Timeline(QWidget):
         return QRectF(left, self._y(pitch), max(3.0, right - left), max(3.0, self._row_height()))
 
     def _same_row(self, a: int, b: int) -> bool:
-        return drum_lane(a) == drum_lane(b) if self.drums else a == b
+        return a == b
 
     def _hit(self, x: float, y: float):
         """Return (note, on_release_edge) under the cursor, preferring the topmost."""
@@ -299,6 +335,7 @@ class Timeline(QWidget):
             painter.drawRect(selection)
 
     def paintEvent(self, event) -> None:
+        self._sync_drum_scroll()
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(self.theme.background))
         width, height = self.width(), self.height()
@@ -371,12 +408,12 @@ class Timeline(QWidget):
             for note in self.notes:
                 if self.note_preview is not None and self.note_preview[0] == note:
                     preview = self.note_preview[1]
-                    if self.drums and drum_lane(preview.pitch) is None:
+                    if self.drums and self._lane(preview.pitch) is None:
                         hidden += 1
                     else:
                         self._paint_note(painter, preview, None, True, label_note=note)
                     continue
-                if self.drums and drum_lane(note.pitch) is None:
+                if self.drums and self._lane(note.pitch) is None:
                     hidden += 1
                     continue
                 if drag and drag["kind"] == "move" and drag["note"] == note:
@@ -420,15 +457,19 @@ class Timeline(QWidget):
     def _paint_lanes(self, painter: QPainter) -> None:
         top, height, width = self._rows_top(), self._row_height(), self.width()
         painter.fillRect(QRectF(0, self.ROLL_TOP, self.KEYS - 2, top - self.ROLL_TOP), QColor("#20242c"))
-        for lane, (name, _) in enumerate(DRUM_LANES):
-            y = top + lane * height
+        painter.save()
+        painter.setClipRect(QRectF(0, top, width, self._roll_bottom() - top))
+        for lane, definition in enumerate(self._lanes()):
+            y = top + (lane - self.drum_scroll.value()) * height
             painter.fillRect(QRectF(0, y, self.KEYS - 2, height), QColor("#d9dde4" if lane % 2 else "#c4c9d2"))
             if lane % 2:
                 painter.fillRect(QRectF(self.KEYS, y, width - self.KEYS, height), QColor(*self.theme.row_overlay))
             painter.setPen(QColor(150, 165, 195, 90))
             painter.drawLine(0, round(y), width, round(y))
             painter.setPen(QColor("#20242c"))
-            painter.drawText(QRectF(3, y, self.KEYS - 5, height), Qt.AlignmentFlag.AlignVCenter, name)
+            painter.drawText(QRectF(3, y, self.KEYS - 5, height), Qt.AlignmentFlag.AlignVCenter,
+                             f"{definition.pitch}: {definition.name}")
+        painter.restore()
 
     def _paint_beats(self, painter: QPainter) -> None:
         left, right = self.KEYS, self.width()
@@ -468,6 +509,11 @@ class Timeline(QWidget):
 
     def _paint_note(self, painter: QPainter, note, end, selected: bool, *, label_note=None) -> None:
         rect = self._note_rect(note, end)
+        if self.drums:
+            rect = rect.intersected(QRectF(
+                self.KEYS, self._rows_top(), self.width() - self.KEYS, self._roll_bottom() - self._rows_top()))
+            if rect.isEmpty():
+                return
         outside = not self._visible(note)
         color = QColor(self.theme.authored if note.source != "generated" else self.theme.generated)
         scale = scale_pitch_classes(self.project.key) if not self.drums else None
@@ -531,6 +577,8 @@ class Timeline(QWidget):
             return
         if not self.track:
             return
+        if self.drums and x < self.KEYS and self._rows_top() <= y < self._roll_bottom():
+            return
         if right and x >= self.KEYS and self.LANE_TOP <= y < self._roll_bottom():
             note = self._hit(x, y)[0] if self._in_roll(x, y) else None
             if note is not None:
@@ -591,9 +639,10 @@ class Timeline(QWidget):
                 note = drag["note"]
                 drag["start"] = max(Fraction(0), grid.snap(note.start + self._raw_beat(x) - drag["beat"]))
                 if self.drums:
-                    lane = drum_lane(self._pitch(y)) - drum_lane(drag["row_pitch"]) + drum_lane(note.pitch)
-                    lane = min(len(DRUM_LANES) - 1, max(0, lane))
-                    drag["pitch"] = note.pitch if lane == drum_lane(note.pitch) else drum_lane_pitch(lane)
+                    lane = self._lane(self._pitch(y)) - self._lane(drag["row_pitch"]) + self._lane(note.pitch)
+                    lanes = self._lanes()
+                    lane = min(len(lanes) - 1, max(0, lane))
+                    drag["pitch"] = lanes[lane].pitch
                 else:
                     drag["pitch"] = min(127, max(0, note.pitch + self._pitch(y) - drag["row_pitch"]))
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
@@ -619,7 +668,7 @@ class Timeline(QWidget):
             self._hover(None, event)
 
     def _hover(self, note, event) -> None:
-        text = note_summary(self.project, note, self.drums) if note is not None else ""
+        text = note_summary(self.project, note, self.drums, self.track) if note is not None else ""
         if note is not None and (words := self.word_labels.get(note_key(note))):
             text += f" | Words: {words}"
         if text != self.toolTip():
@@ -663,6 +712,8 @@ class Timeline(QWidget):
             self.zoom_requested.emit(steps)
             return
         if self.drums:
+            self._sync_drum_scroll()
+            self.drum_scroll.setValue(self.drum_scroll.value() - steps)
             return
         if ctrl and shift:
             middle = (self.low + self.high) // 2

@@ -210,12 +210,15 @@ def record_onset(track: Track, beat: Fraction, keep: bool) -> None:
 
 
 def record_drum(track: Track, project: Project, start: Fraction, end: Fraction, pitch: int, keep: bool) -> None:
+    from .drum_lanes import family_for
+
     t0, t1 = project.grid.beat_to_seconds(start), project.grid.beat_to_seconds(end)
     track.training[:] = [
         row for row in track.training
         if not (row.get("domain") == "drum" and row.get("start") == t0 and row.get("pitch") == pitch)
     ]
-    track.training.append({"domain": "drum", "start": t0, "end": t1, "pitch": pitch, "keep": keep})
+    track.training.append({"domain": "drum", "start": t0, "end": t1, "pitch": pitch, "keep": keep,
+                           "family": family_for(track, pitch)})
     track.revision += 1
 
 

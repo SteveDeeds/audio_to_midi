@@ -583,7 +583,7 @@ class StaffView(QWidget):
         note = self._hit(point)
         if note is not None and note.source is not None:
             self.setCursor(Qt.CursorShape.SizeAllCursor)
-            text = note_summary(self.project, note.source.note, self.track.role == "drums")
+            text = note_summary(self.project, note.source.note, self.track.role == "drums", self.track)
             text += f" | Export fragment: {note_value(note.duration) or str(note.duration) + ' quarters'}"
             QToolTip.showText(event.globalPosition().toPoint(), text, self)
         else:

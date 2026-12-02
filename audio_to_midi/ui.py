@@ -35,7 +35,8 @@ from audio_to_midi.application import (
     mix_cqt, publish, record_drum, record_onset, replace_stem, stems_for_chords, token, track_end,
 )
 from audio_to_midi.chord_view import ChordView
-from audio_to_midi.dialogs import NoteInfoDialog, PlaybackSettingsDialog, TappingCalibrationDialog, TimingDialog
+from audio_to_midi.dialogs import DrumLanesDialog, NoteInfoDialog, PlaybackSettingsDialog, TappingCalibrationDialog, TimingDialog
+from audio_to_midi.drum_lanes import lanes_for, remap_generated, set_lanes
 from audio_to_midi.domain import Note, Project, Track
 from audio_to_midi.feedback import FeedbackError, FeedbackJournal, note_data
 from audio_to_midi.midi import export_midi, export_musicxml, import_notes
@@ -306,6 +307,7 @@ class ProjectWindow(QMainWindow):
                               checkable=True)
         self.auto.setChecked(True)
         model.addSeparator()
+        self._act(model, "drum_lanes", "Drum lanes...", self._drum_lane_settings)
         self._act(model, "profile", "Import onset profile...", self._profile)
         model.addSeparator()
         self._act(model, "detect_words", "Detect vocal words...", self._detect_words)
@@ -770,6 +772,7 @@ class ProjectWindow(QMainWindow):
             "clear_track": (track is not None, "Choose a track first."),
             "clear_all": (bool(self.project.tracks or self.project.chords), "Nothing to clear."),
             "analyze": (transcribable, "Choose a transcribable stem."),
+            "drum_lanes": (bool(track and track.role == "drums"), "Choose a drums track first."),
             "analyze_all": (
                 transcribable and track is not None and track.model not in VOCAL_MODELS,
                 "Neural vocal models only analyze visible bars. Navigate to another window to process it."
@@ -1538,6 +1541,7 @@ class ProjectWindow(QMainWindow):
             track.notes.authored, track.notes.rejections, track.notes.onsets,
             track.training, track.settings.get("imported_midi"), track.notes.detection_level,
             track.settings.get("vocal_words"),
+            track.settings.get("drum_lanes"),
         ))
 
     def _checkpoint(self, key: str | None = None) -> None:
@@ -1553,7 +1557,8 @@ class ProjectWindow(QMainWindow):
 
     @staticmethod
     def _apply_edit_state(track: Track, state: tuple) -> None:
-        authored, rejections, onsets, training, imported, detection_level, words = state
+        authored, rejections, onsets, training, imported, detection_level, words, drum_lanes = state
+        before_lanes = lanes_for(track) if track.role == "drums" else None
         track.notes.authored = authored
         track.notes.rejections = rejections
         track.notes.onsets = onsets
@@ -1567,6 +1572,12 @@ class ProjectWindow(QMainWindow):
             track.settings.pop("vocal_words", None)
         else:
             track.settings["vocal_words"] = words
+        if drum_lanes is None:
+            track.settings.pop("drum_lanes", None)
+        else:
+            track.settings["drum_lanes"] = drum_lanes
+        if before_lanes is not None:
+            remap_generated(track, before_lanes, lanes_for(track))
 
     @contextmanager
     def _feedback_edit(self, track: Track, action: str, before=(), *, fields=(), region=None, target=None):
@@ -1670,6 +1681,27 @@ class ProjectWindow(QMainWindow):
         self._queue_visible()
 
     # -- note editing -----------------------------------------------------
+    def _drum_lane_settings(self) -> None:
+        track = self._require_transcribable()
+        if track.role != "drums":
+            raise ValueError("Choose a drums track first.")
+        dialog = DrumLanesDialog(self, track)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            self._set_drum_lanes(dialog.values())
+
+    def _set_drum_lanes(self, lanes) -> None:
+        track = self._require_transcribable()
+        if lanes == lanes_for(track):
+            return
+        # Validate before checkpointing so a rejected assignment is not an edit.
+        proposed = deepcopy(track)
+        set_lanes(proposed, lanes)
+        with self._feedback_edit(track, "drum_lanes"):
+            self._checkpoint()
+            set_lanes(track, lanes)
+        self._stop()
+        self._edited(track)
+
     def _confidence_changed(self) -> None:
         if self._building or self.active is None:
             return
@@ -1773,7 +1805,7 @@ class ProjectWindow(QMainWindow):
         """Edit or delete one note from its context menu."""
         if not self.active or note not in self._rows:
             raise ValueError("The note changed; try again.")
-        dialog = NoteInfoDialog(self, self.project, note, drums=self.active.role == "drums")
+        dialog = NoteInfoDialog(self, self.project, note, drums=self.active.role == "drums", track=self.active)
         if dialog.exec() != NoteInfoDialog.DialogCode.Accepted:
             return
         if dialog.deleted:

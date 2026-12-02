@@ -764,11 +764,30 @@ Starts must fit the selected grid; note ends can use half-grid intervals,
 just like dragging.
 
 **Drums** have their own view: the spectrogram fills the top half, and below it
-are ADTOF's five lanes - Cymbal, Hi-hat, Tom, Snare and Kick - instead of piano
-keys. Clicking a lane adds that drum (GM notes 49, 42, 47, 38 and 36). Imported
-drum notes appear in their lane (an open hi-hat, 46, shows as Hi-hat and keeps
-its note); kit pieces ADTOF does not model are not drawn, but stay in the MIDI
-export, and a note at the top of the view says how many are hidden.
+are drum lanes instead of piano keys. New tracks start with five lanes:
+Cymbal, Hi-hat, Tom, Snare and Kick (MIDI notes 49, 42, 47, 38 and 36).
+Other pitches already in the track get their own rows automatically: open
+hi-hat 46 stays separate from closed hi-hat 42, and toms, ride/crash, and unusual
+percussion are not hidden or silently collapsed. Simultaneous hits stay
+independently editable. Scroll the mouse wheel over the drum roll, or use its
+vertical scrollbar, when there are more rows than fit on screen.
+
+Choose **Model > Drum lanes...** to rename a lane or select its MIDI output
+from 0-127; standard GM notes include instrument names. **Add lane** creates
+another row. For a new lane, choose its **Learning type** explicitly if its
+custom output number does not describe the sound under General MIDI (for
+example, a tom routed to MIDI 80). Automatic uses the new lane's GM note.
+Existing lanes keep their original learning type when their output changes.
+The starter Tom lane remains broad ADTOF tom evidence, not a claim that every
+native hit is a correctly classified mid tom.
+
+**Apply remaps existing and future hits in the changed lane**, including
+authored/generated notes and pitch-specific rejections/feedback. Timing,
+velocity and simultaneous notes on other lanes are preserved. Duplicate output
+assignments are rejected rather than silently merging rows. Lane settings are
+saved per track, support Undo/Redo, and refresh pending analysis safely.
+Playback, MIDI export (percussion channel 10) and MusicXML use the chosen output.
+Changing only a lane's name does not transpose its hits.
 
 With **ADTOF**, confirming or adding a hit also teaches positive acoustic
 fingerprints for this song. Up to ten overlapping micro-clusters per drum
