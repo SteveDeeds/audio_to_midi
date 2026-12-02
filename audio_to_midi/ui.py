@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 import json
@@ -21,13 +21,13 @@ import soundfile as sf
 from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+    QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
     QPushButton, QSizePolicy, QSlider, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from audio_to_midi import beats as beat_logic
 from audio_to_midi.adapters import Cancelled, MODELS
-from audio_to_midi.model_choices import MADMOM_COMBINATIONS, MODEL_LABELS
+from audio_to_midi.model_choices import MADMOM_COMBINATIONS
 from audio_to_midi.pipeline import Cancelled as PreparationCancelled
 from audio_to_midi.application import (
     CHORD_MODELS, HARMONY_ROLES, TranscriptionService, add_stem, analyze_harmony, complete, covered,
@@ -38,6 +38,7 @@ from audio_to_midi.chord_view import ChordView
 from audio_to_midi.dialogs import DrumLanesDialog, NoteInfoDialog, PlaybackSettingsDialog, TappingCalibrationDialog, TimingDialog
 from audio_to_midi.drum_lanes import lanes_for, remap_generated, set_lanes
 from audio_to_midi.domain import Note, Project, Track
+from audio_to_midi.instruments import InstrumentExport, eligibility as instrument_eligibility, extract_instrument
 from audio_to_midi.feedback import FeedbackError, FeedbackJournal, note_data
 from audio_to_midi.midi import export_midi, export_musicxml, import_notes
 from audio_to_midi.musicxml import QUANTIZATIONS
@@ -56,7 +57,7 @@ from audio_to_midi.staff import StaffView
 from audio_to_midi.timebase import Grid, beat_bpm
 from audio_to_midi.timeline import PITCH_RANGES, Timeline
 from audio_to_midi.timing import BeatSession
-from audio_to_midi.vocal_settings import CONTROLS as VOCAL_CONTROLS, MODEL_DESCRIPTIONS, VOCAL_MODELS, VocalParameters
+from audio_to_midi.vocal_settings import VOCAL_MODELS
 from audio_to_midi.vocal_words import note_key, note_words
 from audio_to_midi.view_theme import THEMES, view_theme
 
@@ -194,11 +195,13 @@ class ProjectWindow(QMainWindow):
         self._clock: tuple[float, float, float, float] | None = None  # (monotonic start, from, until, speed)
         self.actions: dict[str, QAction] = {}
         self.tool_buttons: dict[str, QToolButton] = {}
+        self._saved_project = self._project_snapshot()
         self._build()
         self._set_display_theme(str(self.settings.value("view/theme", "dark")))
         self._set_play_cursor(0.0)
         self._sync_tracks()
-        self._saved_project = deepcopy(self.project)
+        self._saved_project = self._project_snapshot()
+        self._update_window_title()
 
     # -- state ------------------------------------------------------------
     @property
@@ -248,6 +251,7 @@ class ProjectWindow(QMainWindow):
         file.addSeparator()
         self._act(file, "export", "&Export MIDI...", self._export, "Ctrl+E")
         self._act(file, "export_xml", "Export score (MusicXML)...", self._export_score)
+        self._act(file, "extract_instrument", "Extract instrument from stem (experimental)...", self._extract_instrument)
         file.addSeparator()
         self._act(file, "playback", "Playback settings...", self._playback_settings)
         file.addSeparator()
@@ -299,7 +303,7 @@ class ProjectWindow(QMainWindow):
                 )
                 self.theme_group.addAction(action)
 
-        model = bar.addMenu("&Model")
+        model = bar.addMenu("&Transcription")
         self._act(model, "analyze", "Analyze &visible bars", lambda: self._analyze(False))
         self._act(model, "analyze_all", "Analyze &whole track", lambda: self._analyze(True))
         self.auto = self._act(model, "auto", "&Reanalyze after edits",
@@ -308,26 +312,14 @@ class ProjectWindow(QMainWindow):
         self.auto.setChecked(True)
         model.addSeparator()
         self._act(model, "drum_lanes", "Drum lanes...", self._drum_lane_settings)
-        self._act(model, "profile", "Import onset profile...", self._profile)
+        self._act(model, "profile", "Import onset profile...", self._profile).setVisible(False)
         model.addSeparator()
         self._act(model, "detect_words", "Detect vocal words...", self._detect_words)
         self._act(model, "import_words", "Import vocal word timings...", self._import_words)
         model.addSeparator()
         self._act(model, "cancel", "&Cancel analysis", self._cancel, "Esc")
-        model.addSeparator()
-        recognizers = model.addMenu("C&hord recognizer")
-        group = QActionGroup(self)
-        saved = self.settings.value("chords/model", "template")
-        for name, text in CHORD_MODELS.items():
-            action = self._act(recognizers, f"chord_{name}", text,
-                               lambda checked, n=name: self._chord_model_chosen(n) if checked else None,
-                               checkable=True)
-            group.addAction(action)
-            action.setChecked(name == saved)
-        if group.checkedAction() is None:
-            self.actions["chord_template"].setChecked(True)
-        advanced = model.addMenu("&Advanced")
-        self._act(advanced, "key_chroma", "Show &key CQT...", self._show_key_chroma)
+        advanced = model.addMenu("&Feedback")
+        self._act(view, "key_chroma", "Show &key CQT...", self._show_key_chroma)
         capture = self._act(
             advanced, "capture_feedback", "Capture local edit feedback",
             self._set_capture_feedback, checkable=True)
@@ -349,47 +341,6 @@ class ProjectWindow(QMainWindow):
         self.tracks.setMinimumWidth(150)
         self.tracks.currentIndexChanged.connect(self._track_changed)
         row.addWidget(self.tracks)
-        row.addWidget(QLabel("Model:"))
-        self.models = QComboBox()
-        self.models.setMinimumWidth(150)
-        self.models.currentTextChanged.connect(self._model_changed)
-        row.addWidget(self.models)
-        self.model_source = QComboBox()
-        self.model_source.addItem("Stem-derived", "stem")
-        self.model_source.addItem("Full-mix-derived", "mix")
-        self.model_source.setToolTip(
-            "YourMT3+ input provenance. Full-mix output is retained separately and filtered "
-            "by instrument program; it is never silently substituted for stem output. "
-            "YourMT3+ exposes no retained note confidence/logits; velocity is not confidence."
-        )
-        self.model_source.currentIndexChanged.connect(self._model_source_changed)
-        row.addWidget(self.model_source)
-        self.vocal_panel = QWidget()
-        vocal_layout = QHBoxLayout(self.vocal_panel)
-        vocal_layout.setContentsMargins(0, 0, 0, 0)
-        vocal_layout.setSpacing(6)
-        self.vocal_controls: dict[str, QDoubleSpinBox] = {}
-        for name, text, low, high, step, decimals, suffix, help_text in VOCAL_CONTROLS:
-            column = QVBoxLayout()
-            column.setSpacing(1)
-            label = QLabel(text)
-            label.setToolTip(help_text)
-            control = QDoubleSpinBox()
-            control.setObjectName(f"vocal_{name}")
-            control.setDecimals(decimals)
-            control.setRange(low, high)
-            control.setSingleStep(step)
-            control.setSuffix(suffix)
-            control.setMaximumWidth(86)
-            control.setKeyboardTracking(False)
-            control.setToolTip(help_text)
-            control.valueChanged.connect(lambda _: self._guard(self._vocal_parameters_changed))
-            self.vocal_controls[name] = control
-            column.addWidget(label)
-            column.addWidget(control)
-            vocal_layout.addLayout(column)
-        self.vocal_panel.setToolTip("Select madmom_cnn or madmom_brnn for vocal syllable controls. Only visible bars are analyzed.")
-        row.addWidget(self.vocal_panel)
         row.addStretch(1)
         self.stages = QLabel()
         self.stages.setToolTip("Workflow: import the mix, count bars, then stems.")
@@ -577,8 +528,9 @@ class ProjectWindow(QMainWindow):
         self.track_splitter.addWidget(self.pages)
         self.track_splitter.addWidget(self.staff_panel)
         self.track_splitter.setCollapsible(0, False)
-        self.track_splitter.setStretchFactor(0, 3)
-        self.track_splitter.setStretchFactor(1, 2)
+        self.track_splitter.setStretchFactor(0, 1)
+        self.track_splitter.setStretchFactor(1, 0)
+        self.track_splitter.setSizes([600, self.staff_panel.minimumSizeHint().height()])
         root.addWidget(self.track_splitter, 1)
 
         self.status = StatusLabel()
@@ -714,7 +666,7 @@ class ProjectWindow(QMainWindow):
         self._building = building
         self.summary.setText(self._summary_text())
         self.stages.setText(self._stage_text())
-        self.setWindowTitle(f"{self.project.name} - Audio to MIDI")
+        self._update_window_title()
         self._update_actions()
 
     def _summary_text(self) -> str:
@@ -752,6 +704,7 @@ class ProjectWindow(QMainWindow):
         tapping = self.tapping
         self.speed_choice.setEnabled(not tapping)
         transcribable = track is not None
+        instrument_reason = instrument_eligibility(track)
         rules = {
             "import_stems": (has_mix, "Import a mix first."),
             "import_midi": (track is not None, "Choose a track first."),
@@ -762,6 +715,10 @@ class ProjectWindow(QMainWindow):
                     (t.notes.generated or t.notes.authored) for t in self.project.tracks
                 ),
                 "Transcribe a track or detect chords first.",
+            ),
+            "extract_instrument": (
+                not instrument_reason and not busy and not tapping,
+                instrument_reason or "Finish the current task or downbeat tapping first.",
             ),
             "detect": (has_mix and not tapping, "Import a mix first (File > Import mix)."),
             "tap": (tapping or self.session is not None, "Detect tempo first."),
@@ -848,25 +805,8 @@ class ProjectWindow(QMainWindow):
         self._stop_scrub_repeat()
         self._cancel(analysis_only=True)
         self._building = True
-        self.models.clear()
         track = self.active
         view = self.view
-        if track and MODELS[track.role]:
-            for name in MODELS[track.role]:
-                self.models.addItem(MODEL_LABELS.get(name, name), name)
-            for index in range(self.models.count()):
-                description = MODEL_DESCRIPTIONS.get(self.models.itemData(index))
-                if description:
-                    self.models.setItemData(index, description, Qt.ItemDataRole.ToolTipRole)
-            self.models.setCurrentIndex(self.models.findData(track.model))
-        elif view == CHORDS:
-            for name, text in CHORD_MODELS.items():
-                self.models.addItem(text, name)
-            self.models.setCurrentIndex(self.models.findData(self.chord_model))
-        self.models.setEnabled(bool(track and MODELS[track.role]) or view == CHORDS)
-        self.models.setToolTip("Chord recognizer used by Edit > Detect chords" if view == CHORDS else "")
-        self._sync_model_source()
-        self._sync_vocal_controls()
         self._building = False
         self.timeline.set_role(track.role if track else (MIX if view == MIX else None))
         self.timeline.selected = None
@@ -1012,7 +952,7 @@ class ProjectWindow(QMainWindow):
         view.update()
 
     def _show_key_chroma(self) -> None:
-        """Model > Advanced > Show key CQT: folded pitch-class energy per register for a chosen audio."""
+        """View > Show key CQT: folded pitch-class energy per register for a chosen audio."""
         from audio_to_midi.key_view import KeyChromaDialog
 
         if not self.project.mix_path:
@@ -1031,17 +971,22 @@ class ProjectWindow(QMainWindow):
     def _load_key_chroma(self, source: str) -> None:
         from audio_to_midi.chords import band_chroma
         from audio_to_midi.notation import spelling
-        from audio_to_midi.spectrogram import LOW_PITCH
+        from audio_to_midi.spectrogram import KEY_BINS_PER_SEMITONE, LOW_PITCH
 
         dialog, project = self._key_dialog, deepcopy(self.project)
         track = next((t for t in project.tracks if t.id == source), None)
         path = track.audio_path if track else project.mix_path
+        if not path:
+            raise ValueError("Import audio before computing the key CQT.")
         identity = (source, _harmony_identity(project) if source == "key" else media_identity(path))
 
         def show(profiles):
             if dialog is not self._key_dialog or dialog.current() != source:
                 return
-            keys = {name: key_from_chroma(vector) if vector.any() else "" for name, vector in profiles.items()}
+            keys = {
+                name: key_from_chroma(vector, bins_per_semitone=KEY_BINS_PER_SEMITONE) if vector.any() else ""
+                for name, vector in profiles.items()
+            }
             dialog.show_result(profiles, spelling(self.project.key), keys)
 
         if identity in self._key_chroma:
@@ -1049,8 +994,10 @@ class ProjectWindow(QMainWindow):
             return
 
         def work(cancelled):
-            cqt = harmony_cqt(project, cancelled)[2] if source == "key" else mix_cqt(path, cancelled)[0]
-            return band_chroma(cqt, LOW_PITCH)
+            cqt = harmony_cqt(project, cancelled)[2] if source == "key" else mix_cqt(
+                path, cancelled, bins_per_semitone=KEY_BINS_PER_SEMITONE,
+            )[0]
+            return band_chroma(cqt, LOW_PITCH, bins_per_semitone=KEY_BINS_PER_SEMITONE)
 
         def accept(profiles):
             self._key_chroma[identity] = profiles
@@ -1059,100 +1006,19 @@ class ProjectWindow(QMainWindow):
         dialog.set_message("Computing the CQT of the whole song...")
         self._run(work, accept, kind="mix", message="Computing the key CQT...")
 
-    def _chord_model_chosen(self, name: str) -> None:
-        self.settings.setValue("chords/model", name)
-        if self.view == CHORDS and self.models.currentData() != name:
-            self._building = True
-            self.models.setCurrentIndex(self.models.findData(name))
-            self._building = False
-        self._redetect_with(name)
-
-    def _redetect_with(self, name: str) -> None:
-        """Switching recognizer re-runs detection so the change is visible right away."""
-        if self.project.mix_path:
-            self.status.setText(f"Chord recognizer: {CHORD_MODELS[name]}.")
-            QTimer.singleShot(0, self._detect_chords_safely)
-
     def _detect_chords_safely(self) -> None:
         try:
             self._detect_chords()
         except Exception as error:
             QMessageBox.warning(self, "Detect chords", str(error))
 
-    def _model_changed(self, model: str) -> None:
-        if not self._building and self.view == CHORDS and not self.active:
-            name = self.models.currentData()
-            if name in CHORD_MODELS and not self.actions[f"chord_{name}"].isChecked():
-                self.actions[f"chord_{name}"].setChecked(True)
-                self.settings.setValue("chords/model", name)
-                self._redetect_with(name)
-            return
-        if not self._building and self.active and model:
-            model = self.models.currentData() or model
-            self._cancel(analysis_only=True)
-            self._cancel_yourmt3(self.active.id)
-            self.active.model = model
-            if model != "yourmt3":
-                self.active.settings.pop("inference_source", None)
-            self.active.settings.pop("decoder_parameters", None)
-            if model in VOCAL_MODELS:
-                self.active.settings.setdefault("vocal_parameters", asdict(VocalParameters()))
-            self.active.revision += 1
-            self._sync_vocal_controls()
-            self._sync_model_source()
-            self._refresh()
-            self._queue_visible()
-            if model in VOCAL_MODELS and self.active.settings.get("onset_profile"):
-                self.status.setText("Neural vocal models use direct note/onset feedback; the legacy feature profile remains saved for legacy models.")
-
-    def _sync_model_source(self) -> None:
-        track = self.active
-        enabled = bool(track and track.model == "yourmt3")
-        self.model_source.setVisible(enabled)
-        blocked = self.model_source.blockSignals(True)
-        self.model_source.setCurrentIndex(self.model_source.findData(
-            track.settings.get("inference_source", "stem") if track else "stem"))
-        self.model_source.blockSignals(blocked)
-
-    def _model_source_changed(self) -> None:
-        if self._building or not self.active or self.active.model != "yourmt3":
-            return
-        if self.model_source.currentData() == "mix" and not self.project.mix_path:
-            self._sync_model_source()
-            self.status.setText("Import a full mix before choosing mix-derived YourMT3+.")
-            return
-        self._cancel_yourmt3(self.active.id)
-        self.active.settings["inference_source"] = self.model_source.currentData()
-        self.active.revision += 1
-        self._refresh()
-        self._queue_visible()
-
-    def _sync_vocal_controls(self) -> None:
-        track = self.active
-        self.vocal_panel.setVisible(bool(track and track.role == "vocals"))
-        parameters = VocalParameters.from_dict(track.settings.get("vocal_parameters", {}) if track else {})
-        for name, control in self.vocal_controls.items():
-            blocked = control.blockSignals(True)
-            control.setValue(getattr(parameters, name))
-            control.blockSignals(blocked)
-            control.setEnabled(bool(track and track.model in VOCAL_MODELS))
-
-    def _vocal_parameters_changed(self) -> None:
-        if self._building or self.active is None or self.active.model not in VOCAL_MODELS:
-            return
-        parameters = VocalParameters.from_dict({name: control.value() for name, control in self.vocal_controls.items()})
-        if asdict(parameters) == self.active.settings.get("vocal_parameters"):
-            return
-        self._cancel(analysis_only=True)
-        self.active.settings["vocal_parameters"] = asdict(parameters)
-        self.active.revision += 1
-        self._refresh()
-        self._queue_visible()
-
     # -- window, zoom and grid ------------------------------------------------
     def _set_window(self, start: Fraction) -> None:
+        previous_start = self.timeline.start
         self.timeline.start = max(Fraction(0), start)
         self.timeline.end = self.timeline.start + self.bars * self.project.grid.bar_beats
+        if self.timeline.start != previous_start and self._clock is None:
+            self._set_play_cursor(self.project.grid.beat_to_seconds(self.timeline.start))
 
     def _navigate(self, direction: int) -> None:
         """Scroll half a screen so the previous view's edge stays in sight."""
@@ -1345,7 +1211,8 @@ class ProjectWindow(QMainWindow):
         needs_visible = self.timeline.start < end and not covered(
             self.project, track, self.timeline.start, end)
         needs_background = track.model not in (*VOCAL_MODELS, "yourmt3") and not complete(self.project, track)
-        if needs_visible or needs_background:
+        needs_automatic = track.role in ("bass", "piano", "guitar") and track.model != "precision_pitch"
+        if needs_visible or needs_background or needs_automatic:
             self.debounce.start()
 
     def _analyze(self, whole: bool, auto: bool = False) -> None:
@@ -1353,6 +1220,13 @@ class ProjectWindow(QMainWindow):
             raise ValueError("Choose a transcribable stem.")
         from audio_to_midi import provision
 
+        if self.active.role in ("bass", "piano", "guitar") and self.active.model != "precision_pitch":
+            self._cancel(analysis_only=True)
+            self._cancel_yourmt3(self.active.id)
+            self.active.model = "precision_pitch"
+            self.active.settings.pop("inference_source", None)
+            self.active.settings.pop("decoder_parameters", None)
+            self.active.revision += 1
         model = self.active.model
         if whole and model in VOCAL_MODELS:
             raise ValueError("Neural vocal models only process visible bars. Navigate to another window to analyze it.")
@@ -2053,10 +1927,26 @@ class ProjectWindow(QMainWindow):
         self._refresh()
 
     # -- project files ----------------------------------------------------
+    def _project_snapshot(self) -> Project:
+        project = deepcopy(self.project)
+        # Invalidation counters are not edits; undo can restore saved content
+        # while deliberately advancing these counters.
+        project.revision = 0
+        for track in project.tracks:
+            track.revision = track.notes.revision = 0
+        if self.session is not None:
+            timing = project.stages.setdefault("timing", {"source": project.mix_path})
+            timing["beats"] = self.session.to_json()
+        return project
+
+    def _update_window_title(self) -> None:
+        unsaved = self._project_snapshot() != self._saved_project
+        self.setWindowModified(unsaved)
+        self.setWindowTitle(f"{self.project.name}{'*' if unsaved else ''} - Audio to MIDI")
+
     def _confirm_replace(self) -> bool:
-        if self.session is not None or "timing" in self.project.stages:
-            self._store_timing()
-        return self.project == self._saved_project or QMessageBox.question(
+        self._update_window_title()
+        return not self.isWindowModified() or QMessageBox.question(
             self, "Unsaved changes", "Unsaved changes will be lost. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) == QMessageBox.StandardButton.Yes
@@ -2079,7 +1969,8 @@ class ProjectWindow(QMainWindow):
         self._set_window(Fraction(0))
         self._set_play_cursor(0.0)
         self._sync_tracks()
-        self._saved_project = deepcopy(self.project)
+        self._saved_project = self._project_snapshot()
+        self._update_window_title()
 
     def _new(self) -> None:
         if not self._confirm_replace():
@@ -2158,7 +2049,8 @@ class ProjectWindow(QMainWindow):
         if self.session is not None or "timing" in self.project.stages:
             self._store_timing()
         save_project(self.project, self.folder)
-        self._saved_project = deepcopy(self.project)
+        self._saved_project = self._project_snapshot()
+        self._update_window_title()
         self.status.setText(f"Saved {self.folder}")
 
     def _import_mix(self) -> None:
@@ -2287,6 +2179,67 @@ class ProjectWindow(QMainWindow):
             export_midi(self.project, Path(path), selected, include_chords=include_chords)
             self.status.setText(f"{'PARTIAL' if partial else 'Complete'} MIDI exported: {path}")
 
+    def _extract_instrument(self) -> None:
+        track = self.active
+        if track is None:
+            raise ValueError("Choose a stem track first.")
+        reason = instrument_eligibility(track)
+        if reason:
+            raise ValueError(reason)
+        if self.job or self._yourmt3_jobs or self.tapping:
+            raise ValueError("Finish the current task or downbeat tapping first.")
+        scope = "Every resolved note across the full stem is considered for the tensor; there is no bar or example-count limit."
+        if track.role == "drums":
+            scope += " Drum voices are mapped to their original MIDI keys as unlooped one-shots."
+        elif track.role == "vocals":
+            scope += " Vocal samples retain source vowels/articulation; this is not lyric or singing synthesis."
+        if QMessageBox.question(
+            self, "Extract instrument (experimental)",
+            f"{scope}\n\nBuild a Decent Sampler preset "
+            "from the current resolved notes, including unsaved edits? Unusable notes are explicitly "
+            "listed; overlaps contribute mixed observations with reduced weight. Unmeasurable "
+            "releases are labeled provisional. Mixed instruments and bleed may remain.\n\n"
+            "Full-stem training can take several minutes. Processing runs "
+            "in a cancellable worker with one render at a time. Completed renders are cached "
+            "beside the chosen output folder for retrying. Source audio and project are not changed.",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        parent = QFileDialog.getExistingDirectory(
+            self, "Choose instrument output parent (outside source project/media)", str(Path.home()),
+        )
+        if not parent:
+            return
+        output = Path(parent) / f"{track.role.title()}-Instrument-{time.strftime('%Y%m%d-%H%M%S')}"
+        snapshot = deepcopy(self.project)
+        folder = self.folder
+        track_id = track.id
+        self._run(
+            lambda cancel, report: extract_instrument(
+                snapshot, track_id, output, project_folder=folder, cancel=cancel, progress=report,
+            ),
+            self._instrument_exported, "instrument",
+            "Extracting instrument from stem...", reports=True,
+        )
+
+    def _instrument_exported(self, result: InstrumentExport) -> None:
+        self.status.setText(f"Instrument exported in {result.seconds:.1f}s: {result.preset}")
+        button = QMessageBox.information(
+            self, "Instrument ready",
+            f"Open this preset in Decent Sampler:\n{result.preset}\n\n"
+            f"Keep Samples beside it. ZIP package:\n{result.archive}\n\n"
+            f"Completed in {result.seconds:.1f}s ({result.cache_hits}/{result.samples} cached renders). "
+            f"Trained from {result.training_notes} notes; {result.excluded_notes} unusable notes "
+            "are listed in the audit. The output folder also contains listening previews and timings.json.",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Open,
+            QMessageBox.StandardButton.Ok,
+        )
+        if button == QMessageBox.StandardButton.Open:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(result.directory))):
+                raise OSError(f"Could not open instrument output folder: {result.directory}")
+
     def _export_score(self) -> None:
         chosen = self._export_scope("Export score", "score")
         if chosen is None:
@@ -2394,10 +2347,16 @@ class ProjectWindow(QMainWindow):
             raise ValueError("Import a mix first (File > Import mix).")
 
         def work(cancel):
+            from audio_to_midi.spectrogram import KEY_BINS_PER_SEMITONE, cqt_image
+
             audio, rate = sf.read(path, dtype="float32", always_2d=True)
             detection = beat_logic.detect(audio.mean(axis=1), rate, cancel)
+            key_cqt = cqt_image(audio, rate, bins_per_semitone=KEY_BINS_PER_SEMITONE)
             try:
-                key = detect_key(detection.cqt)
+                key = detect_key(
+                    key_cqt,
+                    bins_per_semitone=KEY_BINS_PER_SEMITONE,
+                )
             except ValueError:
                 key = ""
             return detection, key
@@ -2662,7 +2621,7 @@ class ProjectWindow(QMainWindow):
         if not notes:
             if track.notes.generated or track.notes.authored:
                 return summary + " No notes remain visible after filtering or edits; review the AI notes slider and rests." + word_hint
-            return summary + " No musical notes yet; choose a pitch model and Analyze visible bars." + word_hint
+            return summary + " No musical notes yet; choose Transcription > Analyze visible bars." + word_hint
         start = min(self.project.grid.beat_to_seconds(n.start) for n in notes)
         end = max(self.project.grid.beat_to_seconds(n.end) for n in notes)
         return (
@@ -2705,17 +2664,13 @@ class ProjectWindow(QMainWindow):
         from audio_to_midi.vocal_words import annotation_from_analysis
 
         track = self._vocal_track()
-        model, ok = QInputDialog.getItem(
-            self, "Detect vocal words", "Local Whisper model (English)", ["small.en", "base.en"], 0, False,
-        )
-        if not ok:
-            return
+        model = "small.en"
         needs = provision.missing("lyrics")
         if QMessageBox.question(
             self, "Detect vocal words",
             f"Recognize words from the entire vocal stem using Whisper {model}? "
             "Processing stays local and runs in the background. First use downloads model weights "
-            "(small.en about 461 MB; base.en about 139 MB). Singing may be misrecognized. "
+            "(about 461 MB). Singing may be misrecognized. "
             "Words will be centered on matching notes, without changing notes or splitting syllables. "
             + (f"\nInstall optional MIT-licensed packages: {', '.join(needs)}." if needs else "")
             + ("\nThis replaces the track's existing word annotations (Undo restores them)."
@@ -2821,7 +2776,7 @@ class ProjectWindow(QMainWindow):
 
     @property
     def chord_model(self) -> str:
-        return "btc" if self.actions["chord_btc"].isChecked() else "template"
+        return "btc" if self.settings.value("chords/model", "template") == "btc" else "template"
 
     def _detect_chords(self) -> None:
         if not self.project.mix_path:
@@ -2918,15 +2873,16 @@ class ProjectWindow(QMainWindow):
         return path
 
     def _set_play_cursor(self, seconds: float, *, follow: bool = False) -> None:
-        self.play_cursor = max(0.0, seconds)
-        self.timeline.playhead = self.chord_view.playhead = self.staff.playhead = self.play_cursor
-        beat = self.project.grid.seconds_to_beat(self.play_cursor)
+        seconds = max(0.0, seconds)
+        beat = self.project.grid.seconds_to_beat(seconds)
         if follow and not self.timeline.start <= beat < self.timeline.end:
             self._cancel(analysis_only=True)
             self._set_window((beat // self.project.grid.bar_beats) * self.project.grid.bar_beats)
             self._load_envelope()
             self._refresh()
             self._queue_visible()
+        self.play_cursor = seconds
+        self.timeline.playhead = self.chord_view.playhead = self.staff.playhead = self.play_cursor
         self.timeline.update()
         self.chord_view.update()
         self.staff.update()

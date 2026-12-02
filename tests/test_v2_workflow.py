@@ -501,7 +501,7 @@ class WorkflowTests(unittest.TestCase):
         with patch("audio_to_midi.environment.import_module") as imports:
             report = inspect_environment()
         self.assertTrue(report["base_ready"])
-        self.assertEqual(len(imports.call_args_list), 7)
+        self.assertEqual(len(imports.call_args_list), 9)
         self.assertFalse(any(call.args[0] in ("torchcrepe", "basic_pitch", "demucs") for call in imports.call_args_list))
         import json
         output = io.StringIO()
@@ -607,6 +607,7 @@ class WorkflowTests(unittest.TestCase):
             def block_notes(self, a, b, *args):
                 return [BlockNote(60, b, .8, a == .5, .9)]
         track = app.add_stem(self.project, self.wav, "piano")
+        track.model = "piano_hr"
         backend = TrackBackend.create(track, self.project)
         backend.provider = Poly()
         result = backend.predict(track, F(0), F(4), lambda: False)

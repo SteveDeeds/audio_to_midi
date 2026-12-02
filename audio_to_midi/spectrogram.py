@@ -14,6 +14,7 @@ SAMPLE_RATE = 22050
 HOP_LENGTH = 256
 FLOOR_DB = 60.0
 DISPLAY_BINS_PER_SEMITONE = 3
+KEY_BINS_PER_SEMITONE = 7
 LIGHT_STOPS = (0, .35, .65, .85, 1)
 LIGHT_COLORS = view_theme("light").cqt_colors
 
@@ -36,8 +37,8 @@ def warm_up() -> None:
 
 
 def _rows(bins_per_semitone: int) -> int:
-    if type(bins_per_semitone) is not int or bins_per_semitone not in (1, 3):
-        raise ValueError("CQT resolution must be 1 or 3 bins per half step.")
+    if type(bins_per_semitone) is not int or bins_per_semitone not in (1, 3, 7):
+        raise ValueError("CQT resolution must be 1, 3 or 7 bins per half step.")
     return (HIGH_PITCH - LOW_PITCH + 1) * bins_per_semitone
 
 
@@ -109,6 +110,7 @@ def cqt_image(
     Values are dB below ``reference`` (default: this audio's own peak), floored at FLOOR_DB.
     Pass a whole-song reference so a quiet passage stays dark instead of being stretched.
     Three-bin mode centers each semitone's bins at pitch - 1/3, pitch, pitch + 1/3.
+    Seven-bin mode spans pitch - 3/7 through pitch + 3/7 in 1/7-semitone steps.
     """
     rows = _rows(bins_per_semitone)
     raw = np.asarray(audio)

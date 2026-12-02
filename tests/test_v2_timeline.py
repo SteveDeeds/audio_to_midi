@@ -1,5 +1,6 @@
 from dataclasses import replace
 from fractions import Fraction as F
+from math import log2
 import os
 import unittest
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRect, Qt
+from PySide6.QtCore import QEvent, QPointF, QRect, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
@@ -56,6 +57,61 @@ class TimelineGridTests(unittest.TestCase):
         self.assertEqual(image.pixelColor(x, bottom + 4).name(), "#4ade80")
         self.assertEqual(image.pixelColor(x - 4, bottom + 7).name(), "#4ade80")
         self.assertNotEqual(image.pixelColor(x - 4, bottom + 1).name(), "#4ade80")
+
+    def test_cqt_cursor_draws_exact_pitch_and_five_overtones_in_all_modes(self):
+        timeline = self.timeline
+        timeline.set_cqt(np.zeros((264, 40, 3), dtype=np.uint8))
+        timeline.audio_span = (0, 4)
+        for mode, role in (("notes", "bass"), ("mix", "bass"), ("notes", "drums")):
+            with self.subTest(mode=mode, role=role):
+                timeline.mode, timeline.track.role = mode, role
+                if timeline.drums:
+                    scale = (timeline._rows_top() - timeline.ROLL_TOP) / 88
+                    y = timeline.ROLL_TOP + (108.5 - 48.25) * scale
+                else:
+                    scale = timeline._row_height()
+                    y = timeline._y(48) + .25 * scale
+                x = round(timeline._x(F(7, 10)))
+                baseline = timeline.grab().toImage()
+                timeline.mouseMoveEvent(SimpleNamespace(position=lambda: QPointF(x, y)))
+                image = timeline.grab().toImage()
+                for harmonic in range(1, 7):
+                    row = round(y - 12 * log2(harmonic) * scale)
+                    color = "#ffffff" if harmonic == 1 else "#999999"
+                    self.assertEqual(image.pixelColor(x, row).name(), color)
+                    self.assertEqual(image.pixelColor(x - 5, row).name(), color)
+                    self.assertEqual(image.pixelColor(x + 8, row), baseline.pixelColor(x + 8, row))
+                    self.assertEqual(image.pixelColor(x, row + 1), baseline.pixelColor(x, row + 1))
+                timeline.leaveEvent(QEvent(QEvent.Type.Leave))
+                self.assertEqual(timeline.grab().toImage(), baseline)
+                self.assertEqual(timeline.notes, [])
+
+    def test_cqt_cursor_only_draws_inside_visible_audio_and_clips_markers(self):
+        timeline = self.timeline
+        timeline.set_cqt(np.zeros((264, 40, 3), dtype=np.uint8))
+        timeline.audio_span = (1, 3)
+        y = timeline._y(95) + timeline._row_height() / 2
+        baseline = timeline.grab().toImage()
+        for x, outside_y in (
+            (timeline.KEYS - 1, y),
+            (timeline._x_seconds(.5), y),
+            (timeline._x_seconds(3.5), y),
+            (timeline._x_seconds(2), timeline.ROLL_TOP - 1),
+            (timeline._x_seconds(2), timeline._roll_bottom() + 1),
+        ):
+            timeline.mouseMoveEvent(SimpleNamespace(position=lambda: QPointF(x, outside_y)))
+            self.assertEqual(timeline.grab().toImage(), baseline)
+        x = timeline._x_seconds(1) + 1
+        timeline.mouseMoveEvent(SimpleNamespace(position=lambda: QPointF(x, y)))
+        image = timeline.grab().toImage()
+        self.assertEqual(image.pixelColor(round(x), round(y)).name(), "#ffffff")
+        self.assertEqual(image.pixelColor(round(x) - 3, round(y)),
+                         baseline.pixelColor(round(x) - 3, round(y)))
+        self.assertEqual(image.pixelColor(round(x), timeline.ROLL_TOP - 1),
+                         baseline.pixelColor(round(x), timeline.ROLL_TOP - 1))
+        timeline.set_cqt(None)
+        image = timeline.grab().toImage()
+        self.assertNotEqual(image.pixelColor(round(x), round(y)).name(), "#ffffff")
 
     def test_light_theme_recolors_cqt_and_overview_without_modifying_source_images_or_positions(self):
         timeline = self.timeline

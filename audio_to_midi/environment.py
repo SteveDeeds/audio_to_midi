@@ -11,6 +11,7 @@ import sys
 BASE_PACKAGES = {
     "numpy": "numpy", "scipy": "scipy", "soundfile": "soundfile", "mido": "mido",
     "librosa": "librosa", "PySide6": "PySide6", "pygame": "pygame",
+    "numba": "numba", "threadpoolctl": "threadpoolctl",
 }
 OPTIONAL_PACKAGES = {
     "torchcrepe": "torchcrepe", "basic-pitch": "basic_pitch",

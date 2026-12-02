@@ -102,6 +102,9 @@ def identity(project: Project, track: Track) -> str:
         **({"drum_fingerprint_policy": 1} if track.role == "drums" and track.model == "adtof" else {}),
         **({"vocal_boundary_policy": 1} if track.role == "vocals" else {}),
         **({"vocal_syllable_policy": 1} if track.model in VOCAL_MODELS else {}),
+        **({"precision_pitch_policy": 1,
+            "calibration": [(str(n.start), str(n.end), n.pitch) for n in track.notes.authored]}
+           if track.model == "precision_pitch" else {}),
     }, sort_keys=True).encode()).hexdigest()
 
 
@@ -257,8 +260,10 @@ def import_profile(track: Track, path: Path) -> list[str]:
     return [key for key in payload if key not in ("cand", "feature_schema")]
 
 
-def mix_cqt(path: str, cancelled: Callable[[], bool] = lambda: False):
-    """(semitone CQT image, frame seconds, duration) of a whole file for chords and key."""
+def mix_cqt(
+    path: str, cancelled: Callable[[], bool] = lambda: False, *, bins_per_semitone: int = 1,
+):
+    """(CQT image, frame seconds, duration) of a whole file for chords and key."""
     import librosa
     from audio_to_midi.adapters import Cancelled
     from audio_to_midi.spectrogram import HOP_LENGTH, SAMPLE_RATE, cqt_image
@@ -266,23 +271,27 @@ def mix_cqt(path: str, cancelled: Callable[[], bool] = lambda: False):
     audio, _ = librosa.load(path, sr=SAMPLE_RATE, mono=True)
     if cancelled():
         raise Cancelled()
-    return cqt_image(audio, SAMPLE_RATE), HOP_LENGTH / SAMPLE_RATE, len(audio) / SAMPLE_RATE
+    return (cqt_image(audio, SAMPLE_RATE, bins_per_semitone=bins_per_semitone),
+            HOP_LENGTH / SAMPLE_RATE, len(audio) / SAMPLE_RATE)
 
 
-def detect_key(cqt) -> str:
-    from audio_to_midi.chords import fold_chroma, harmonic_power
+def detect_key(cqt, *, bins_per_semitone: int = 1) -> str:
+    from audio_to_midi.chords import band_chroma
     from audio_to_midi.spectrogram import LOW_PITCH
 
-    chroma = fold_chroma(harmonic_power(cqt), LOW_PITCH)
+    chroma = band_chroma(cqt, LOW_PITCH, bins_per_semitone=bins_per_semitone)["All"]
     if not chroma.any():
         raise ValueError("No pitched harmony is audible in the mix.")
-    return key_from_chroma(chroma.mean(axis=1))
+    return key_from_chroma(chroma, bins_per_semitone=bins_per_semitone)
 
 
-def key_from_chroma(vector) -> str:
-    """Best-matching key for a 12-bin pitch-class profile, spelled with the fewest accidentals."""
+def key_from_chroma(vector, *, bins_per_semitone: int = 1) -> str:
+    """Best key after grouping fine bins by nearest semitone; use the simplest spelling."""
+    import numpy as np
     from core.analysis import detect_key_from_chroma
 
+    if bins_per_semitone != 1:
+        vector = np.asarray(vector).reshape(12, bins_per_semitone).sum(axis=1)
     return preferred_key(normalize_key(detect_key_from_chroma(vector)))
 
 
@@ -392,16 +401,13 @@ def harmony_audio(project: Project, cancelled: Callable[[], bool] = lambda: Fals
 
 
 def harmony_cqt(project: Project, cancelled: Callable[[], bool] = lambda: False, audio=None):
-    """(chord CQT, bass CQT or None, key CQT, frame seconds, duration) for chord detection and display."""
-    from audio_to_midi.spectrogram import HOP_LENGTH, SAMPLE_RATE, cqt_image
+    """(semitone chord/bass CQT, seven-bin key CQT, frame seconds, duration)."""
+    from audio_to_midi.spectrogram import HOP_LENGTH, KEY_BINS_PER_SEMITONE, SAMPLE_RATE, cqt_image
 
-    if audio is None and not harmony_sources(project).from_stems:
-        cqt, frame_seconds, duration = mix_cqt(harmony_sources(project).chords[0], cancelled)
-        return cqt, None, cqt, frame_seconds, duration
     chord_audio, bass_audio, key_audio = audio or harmony_audio(project, cancelled)
     chord_cqt = cqt_image(chord_audio, SAMPLE_RATE)
     bass_cqt = cqt_image(bass_audio, SAMPLE_RATE) if bass_audio is not None else None
-    key_cqt = chord_cqt if key_audio is chord_audio else cqt_image(key_audio, SAMPLE_RATE)
+    key_cqt = cqt_image(key_audio, SAMPLE_RATE, bins_per_semitone=KEY_BINS_PER_SEMITONE)
     return chord_cqt, bass_cqt, key_cqt, HOP_LENGTH / SAMPLE_RATE, len(chord_audio) / SAMPLE_RATE
 
 
@@ -415,13 +421,13 @@ def analyze_harmony(project: Project, cancelled: Callable[[], bool] = lambda: Fa
     ``btc`` runs the BTC transformer on the same audio (see audio_to_midi/btc.py).
     """
     from audio_to_midi.chords import recognize
-    from audio_to_midi.spectrogram import LOW_PITCH, SAMPLE_RATE
+    from audio_to_midi.spectrogram import KEY_BINS_PER_SEMITONE, LOW_PITCH, SAMPLE_RATE
 
     if model not in CHORD_MODELS:
         raise ValueError(f"Unknown chord model {model!r}")
     audio = harmony_audio(project, cancelled) if model == "btc" else None
     cqt, bass_cqt, key_cqt, frame_seconds, duration = harmony_cqt(project, cancelled, audio)
-    key = project.key or detect_key(key_cqt)
+    key = project.key or detect_key(key_cqt, bins_per_semitone=KEY_BINS_PER_SEMITONE)
     if model == "btc":
         from audio_to_midi import btc
 

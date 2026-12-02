@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from fractions import Fraction
+from math import log2
 
 import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
@@ -124,6 +125,7 @@ class Timeline(QWidget):
         self.drum_scroll.valueChanged.connect(lambda _: self.update())
         self._lane_cache_key = None
         self._lane_cache = []
+        self._cqt_cursor: QPointF | None = None
 
     # Geometry -------------------------------------------------------------
     def set_role(self, role: str | None) -> None:
@@ -439,6 +441,34 @@ class Timeline(QWidget):
                 painter.drawPolygon(QPolygonF([
                     QPointF(x, bottom), QPointF(x - 6, bottom + 9), QPointF(x + 6, bottom + 9),
                 ]))
+        self._paint_harmonics(painter)
+
+    def _paint_harmonics(self, painter: QPainter) -> None:
+        if self._cqt_cursor is None or self.cqt is None or self.project is None:
+            return
+        if self.audio_span[1] <= self.audio_span[0]:
+            return
+        low, high = (LOW_PITCH, HIGH_PITCH) if self.drums else (
+            max(self.low, LOW_PITCH), min(self.high, HIGH_PITCH),
+        )
+        if low > high:
+            return
+        top = self.ROLL_TOP if self.drums else self._y(high)
+        bottom = self._rows_top() if self.drums else self._y(low) + self._row_height()
+        left = max(self.KEYS, self._x_seconds(self.audio_span[0]))
+        right = min(self.width(), self._x_seconds(self.audio_span[1]))
+        rect = QRectF(left, top, max(0.0, right - left), bottom - top)
+        if not rect.contains(self._cqt_cursor):
+            return
+        pixels_per_semitone = rect.height() / (high - low + 1)
+        painter.save()
+        painter.setClipRect(rect)
+        x, y = self._cqt_cursor.x(), self._cqt_cursor.y()
+        for harmonic in range(1, 7):
+            harmonic_y = round(y - 12 * log2(harmonic) * pixels_per_semitone)
+            painter.setPen(QPen(QColor("#ffffff" if harmonic == 1 else "#999999"), 1))
+            painter.drawLine(QPointF(x - 6, harmonic_y), QPointF(x + 6, harmonic_y))
+        painter.restore()
 
     def _grid_lines(self):
         """(beat, x) of each visible bar, meter beat and selected subdivision."""
@@ -629,6 +659,8 @@ class Timeline(QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         x, y = event.position().x(), event.position().y()
+        self._cqt_cursor = QPointF(x, y)
+        self.update()
         drag = self._drag
         if drag:
             grid = self.project.grid
@@ -666,6 +698,11 @@ class Timeline(QWidget):
         else:
             self.unsetCursor()
             self._hover(None, event)
+
+    def leaveEvent(self, event) -> None:
+        self._cqt_cursor = None
+        self.update()
+        super().leaveEvent(event)
 
     def _hover(self, note, event) -> None:
         text = note_summary(self.project, note, self.drums, self.track) if note is not None else ""

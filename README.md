@@ -14,9 +14,13 @@ Fundamental constraint: models must remain lightweight enough to learn from
 each user edit and update the visible notes interactively. Whole-file analysis
 can run in the background.
 
-The reviewed per-stem rankings, independent cancellable YourMT3+ worker,
-explicit mix/stem sources and disposable inference-evidence cache are described
-in the [model workflow](docs/getting-started.md#5-transcribe-and-correct-notes).
+Transcription is automatic: bass, piano and guitar use strict Basic Pitch
+candidates with spectral dictionary support. Confirmed/authored notes teach the
+dictionary their actual MIDI pitches; without reviews it uses generic atoms.
+There is no automatic octave transposition. The model/source selectors and
+low-level vocal tuning controls have been removed; the confidence slider remains.
+See the [transcription workflow](docs/getting-started.md#5-transcribe-and-correct-notes)
+for calibration, caching and compatibility with saved projects.
 Projects save in schema 5 (including edited note lyrics) and can still open
 schema 3 and 4 projects.
 The AI-notes slider filters saved predictions without rerunning inference;

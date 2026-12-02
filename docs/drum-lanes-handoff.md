@@ -6,7 +6,7 @@ Date: 2026-12-01
 
 Implemented in this session after the user asked to proceed here. Confirmed UX:
 keep five starter lanes, allow additional lanes, and make MIDI reassignment an
-undoable remap of existing and future hits. Use **Model > Drum lanes...**.
+undoable remap of existing and future hits. Use **Transcription > Drum lanes...**.
 Other pitches get separate visible rows, outputs are unique, and acoustic
 learning families remain independent of output numbers.
 See [Getting started](getting-started.md) and
