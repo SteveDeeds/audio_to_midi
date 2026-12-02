@@ -1,5 +1,6 @@
 from dataclasses import replace
 from fractions import Fraction as F
+from itertools import groupby, product
 from math import log2
 import os
 import unittest
@@ -10,13 +11,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from PySide6.QtCore import QEvent, QPointF, QRect, Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from audio_to_midi.domain import Note, Project, Track
 from audio_to_midi.timebase import Grid
 from audio_to_midi.timeline import Timeline
+from audio_to_midi.view_theme import THEMES
 
 
 class TimelineGridTests(unittest.TestCase):
@@ -133,6 +135,103 @@ class TimelineGridTests(unittest.TestCase):
         timeline.set_theme("dark")
         self.assertEqual(timeline.cqt.pixelColor(0, 0).getRgb()[:3], (12, 16, 26))
         np.testing.assert_array_equal(rgb, original)
+
+    def test_note_outlines_leave_background_visible_and_distinguish_suggestions(self):
+        timeline = self.timeline
+        rect = QRectF(20, 20, 90, 24)
+        background = QColor("#627d94")
+        for theme in THEMES:
+            timeline.set_theme(theme)
+            for source in ("generated", "authored", "imported"):
+                for selected, ratio in product((False, True), (1, 2)):
+                    with self.subTest(theme=theme, source=source, selected=selected, ratio=ratio):
+                        note = Note("note", F(1), F(2), 60, source=source)
+                        image = QImage(140 * ratio, 70 * ratio, QImage.Format.Format_ARGB32)
+                        image.setDevicePixelRatio(ratio)
+                        image.fill(background)
+                        def pixel(x, y):
+                            return image.pixelColor(x * ratio, y * ratio)
+                        painter = QPainter(image)
+                        painter.setBrush(QColor("red"))
+                        try:
+                            with patch.object(timeline, "_note_rect", new=lambda *_: rect):
+                                timeline._paint_note(painter, note, None, selected)
+                            self.assertEqual(painter.brush().color(), QColor("red"))
+                        finally:
+                            painter.end()
+                        for x in range(24, 107):
+                            for y in range(24, 41):
+                                self.assertEqual(pixel(x, y), background)
+                        edge = [pixel(x, 20) for x in range(25, 105)]
+                        gaps = sum(color == background for color in edge)
+                        if source == "generated":
+                            self.assertGreater(gaps, 10)
+                            self.assertLess(gaps, 75)
+                            runs = [len(list(run)) for painted, run in
+                                    groupby(color != background for color in edge) if painted]
+                            self.assertGreaterEqual(max(runs), 8)
+                        else:
+                            self.assertEqual(gaps, 0)
+                        if selected:
+                            self.assertIn(QColor(timeline.theme.selected_edge), edge)
+                            self.assertIn(QColor(timeline.theme.selected_edge),
+                                          [pixel(x, 21) for x in range(25, 105)])
+                        else:
+                            self.assertNotIn(QColor(timeline.theme.selected_edge), edge)
+                            if timeline.theme.is_light:
+                                self.assertLessEqual(min(color.lightness() for color in edge), 70)
+                            else:
+                                self.assertGreaterEqual(max(color.lightness() for color in edge), 210)
+
+    def test_out_of_key_notes_use_corner_marker_without_filling_interior(self):
+        timeline = self.timeline
+        timeline.project.key = "C major"
+        rect = QRectF(20, 20, 90, 24)
+        for theme in ("dark", "light"):
+            timeline.set_theme(theme)
+            images = []
+            for pitch in (60, 61):
+                image = QImage(140, 70, QImage.Format.Format_ARGB32)
+                image.fill(QColor("#627d94"))
+                painter = QPainter(image)
+                try:
+                    with patch.object(timeline, "_note_rect", new=lambda *_: rect):
+                        timeline._paint_note(painter, Note("note", F(1), F(2), pitch), None, True)
+                finally:
+                    painter.end()
+                images.append(image)
+            self.assertNotEqual(images[0].pixelColor(21, 21), images[1].pixelColor(21, 21))
+            self.assertEqual(images[1].pixelColor(65, 32), QColor("#627d94"))
+            self.assertEqual(images[0].copy(25, 18, 90, 30), images[1].copy(25, 18, 90, 30))
+
+    def test_hollow_drum_notes_preserve_scrolled_lane_clipping(self):
+        timeline = self.timeline
+        timeline.track.role = "drums"
+        top = timeline._rows_top()
+        background = QColor("#627d94")
+        for source, selected in product(("generated", "authored"), (False, True)):
+            for hidden in (False, True):
+                with self.subTest(source=source, selected=selected, hidden=hidden):
+                    image = QImage(timeline.size(), QImage.Format.Format_ARGB32)
+                    image.fill(background)
+                    rect = QRectF(timeline.KEYS + 20, top - (40 if hidden else 10), 90, 30)
+                    painter = QPainter(image)
+                    try:
+                        with patch.object(timeline, "_note_rect", return_value=rect):
+                            timeline._paint_note(
+                                painter, Note("drum", F(0), F(1), 36, source=source), None, selected,
+                            )
+                    finally:
+                        painter.end()
+                    self.assertEqual(image.pixelColor(timeline.KEYS + 20, round(top - 10)), background)
+                    self.assertEqual(image.pixelColor(timeline.KEYS + 65, round(top + 10)), background)
+                    if hidden:
+                        expected = QImage(image.size(), image.format())
+                        expected.fill(background)
+                        self.assertEqual(image, expected)
+                    else:
+                        edge = [image.pixelColor(x, round(top)) for x in range(timeline.KEYS + 25, timeline.KEYS + 105)]
+                        self.assertTrue(any(color != background for color in edge))
 
     def test_intensity_images_use_light_gradient_and_recolor_without_altering_bins(self):
         from audio_to_midi.spectrogram import colorize

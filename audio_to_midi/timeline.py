@@ -545,19 +545,40 @@ class Timeline(QWidget):
             if rect.isEmpty():
                 return
         outside = not self._visible(note)
-        color = QColor(self.theme.authored if note.source != "generated" else self.theme.generated)
         scale = scale_pitch_classes(self.project.key) if not self.drums else None
-        if scale is not None and note.pitch % 12 not in scale:
-            gray = color.lightness()
-            color = QColor(gray, gray, gray)
         if outside:
-            color.setAlpha(110)
             rect.setHeight(3)
-        painter.fillRect(rect, color)
-        painter.setPen(QPen(QColor(self.theme.selected_edge if selected else self.theme.note_edge), 2 if selected else 1))
+        color = QColor(self.theme.selected_edge)
+        color.setAlpha(110 if outside else 255 if selected else 215)
+        halo = QColor(self.theme.note_edge)
+        halo.setAlpha(70 if outside else 170 if selected else 120)
+        width = 3 if selected else 2
+        suggested = note.source == "generated"
+        pen = QPen(color, width)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        if suggested:
+            pen.setDashPattern([8 / width, 4 / width])
+        halo_pen = QPen(pen)
+        halo_pen.setColor(halo)
+        halo_pen.setWidthF(width + 2)
+        if suggested:
+            # Keep the same 8px dashes and 4px gaps at both outline widths.
+            halo_pen.setDashPattern([8 / (width + 2), 4 / (width + 2)])
+        painter.save()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(halo_pen)
         painter.drawRect(rect)
-        if not outside and rect.width() > 10:
-            painter.fillRect(QRectF(rect.right() - 3, rect.top() + 1, 2, rect.height() - 2), QColor(255, 255, 255, 120))
+        painter.setPen(pen)
+        painter.drawRect(rect)
+        if not outside and scale is not None and note.pitch % 12 not in scale:
+            size = min(3.0, rect.width(), rect.height())
+            marker = QColor(self.theme.accent)
+            marker.setAlpha(color.alpha())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(marker)
+            painter.drawPolygon(QPolygonF([
+                rect.topLeft(), rect.topLeft() + QPointF(size, 0), rect.topLeft() + QPointF(0, size),
+            ]))
         text = self.word_labels.get(note_key(note if label_note is None else label_note))
         if text and not outside:
             painter.save()
@@ -568,9 +589,10 @@ class Timeline(QWidget):
             font = painter.font()
             font.setPixelSize(max(6, min(12, int(rect.height()) - 2)))
             painter.setFont(font)
-            painter.setPen(QColor(self.theme.lyric))
+            painter.setPen(QColor(self.theme.ink))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine, text)
             painter.restore()
+        painter.restore()
 
     # Interaction ----------------------------------------------------------
     def _in_roll(self, x: float, y: float) -> bool:

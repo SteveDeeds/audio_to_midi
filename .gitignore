@@ -24,3 +24,6 @@ input/
 *.musicxml
 Firm Foundation (He Won't)/
 cache/
+
+# Local bass sampling audio and self-contained listening report
+/experimental/outputs/bass-sample-review/

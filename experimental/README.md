@@ -1,5 +1,404 @@
 # Experimental tools
 
+## Bass sample extraction / offline HTML report
+
+This standalone experiment uses one project's bass stem and **resolved, visible
+MIDI notes**, including user edits. It does not transcribe again, edit the project,
+or change the app. Run with the app's existing environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_extraction "C:\Users\steve\Music\2026-11-15 Glowing Glass Project\Flux Dark" --output ".\experimental\outputs\bass-sample-review"
+Start-Process ".\experimental\outputs\bass-sample-review\report.html"
+```
+
+The output directory must be new and outside the source project. The default
+automatically ranks saved notes, selecting up to six duration-comparable examples
+for each of the three most frequent eligible pitches. This is heuristic selection,
+not AI inference. Repeat `--pitch 28` to select pitches, or repeat
+`--note-id "<visible note ID>"` to use explicit examples from the report's note
+table (at least three eligible notes per pitch). `--examples 8` changes the
+automatic group limit.
+
+The self-contained HTML embeds playable WAV audio, downloadable samples,
+waveforms, attack/MIDI markers, shared-scale logarithmic STFT plots, and the
+attenuation mask. Expand each example's source context to check the attack estimate
+against the surrounding, unnormalized stem audio. Compare the original reference, filtered version, and sequential
+A/B at **one shared playback gain** per pitch. Individual source examples are
+sustain-level-matched; those gains are shown. WAVs and `analysis.json` retain
+source hashes, IDs, exclusions, timing, and settings.
+
+Processing downmixes to mono at 24 kHz, estimates attacks from local RMS rises,
+and computes a 4096-sample STFT with 128-sample hop. Across-example median
+magnitudes guide an attenuation-only mask on the best reference's complex STFT.
+The reference's first 100 ms after attack and its unshared tail are bypassed,
+with 50 ms crossfades. No phases are averaged; no time stretching, cross-pitch
+reconstruction, looping, or instrument playback integration is attempted.
+Exported clips have 5 ms endpoint fades to avoid cut-boundary clicks.
+The tail is capped at 200 ms beyond MIDI note-off or before the next note, not
+a measured full release. Shared bleed and separation artifacts remain; median
+filtering may also remove genuine articulation differences. This is a listening
+experiment, **not a demonstrated fidelity improvement**.
+
+Focused validation:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_sample_extraction
+```
+
+### Looped playback / shared sampler package
+
+Build a follow-up report from an existing consensus review (the original review
+and source stem remain untouched):
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_playback ".\experimental\outputs\bass-sample-review" --output ".\experimental\outputs\bass-playable-review"
+```
+
+The new HTML report has **180 ms staccato** and **3-second held** examples for
+each sampled pitch, loop-boundary waveforms, and measured source-release curves.
+The ZIP contains one shared set of mono 24 kHz / 24-bit PCM WAVs, an SFZ mapping,
+a Decent Sampler preset, and Kontakt WAV-import instructions. WAV `smpl` chunks
+carry root MIDI pitch and forward loop points. Kontakt amplitude-envelope setup
+is manual; no NKI is generated. Only the three sampled keys are mapped, at one
+velocity layer. These are local reference renders, not sampler-engine bounces.
+
+Loop search uses matching rising-zero-crossing neighborhoods entirely inside
+the consensus-filtered sustain, after attack protection. A 30 ms linear crossfade
+is baked into the WAV; the loop continues during release. Internal/JSON loop ends
+are exclusive; WAV, SFZ and Decent Sampler endpoints are inclusive.
+
+Release fits use original source tails with at least 150 ms of space before the
+next MIDI note. Fit the observed -5 to -22 dB decline above the noise floor,
+reject poor fits, and use the median extrapolated time to -60 dB from at least
+three notes per pitch. Individual fits and exclusions are retained in
+`mapping.json`. This models the amplitude decline; it does not replay a recorded
+release or reproduce engine-specific envelope curves. Staccato is an earlier
+note-off of the same sample, not a separately recorded muted articulation.
+Shared bleed and loop repetition may remain; listening is still necessary.
+
+### Sustain alternatives / partial-envelope prediction
+
+Compare the earlier short loop with a longer source loop, phase-aligned varied
+source grains, and real-attack/additive-sustain hybrids (static or evolving
+partial levels):
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_sustain ".\experimental\outputs\bass-sample-review" ".\experimental\outputs\bass-playable-review" --output ".\experimental\outputs\bass-sustain-review"
+```
+
+The new report contains five same-gain three-second versions per pitch, measured
+attack/decay/sustain RMS plots from aligned source notes, retained release plots,
+and a selectable measured-versus-predicted envelope for each harmonic partial.
+The previous report and three-format sampler package remain unchanged.
+
+Estimate fundamental tuning within +/-2% of the MIDI pitch, then use
+Gaussian-smoothed complex demodulation to track up to 32 partials below 4 kHz.
+Reject partials below -40 dB of the strongest or with unstable phase drift.
+Fit independent bounded asymptotic exponential amplitudes over the last 150 ms; unsupported trends
+remain constant. Preserve the first 150 ms of real audio and crossfade to
+additive synthesis by 250 ms. Extend phase drift from the last 120 ms and anchor
+each predicted amplitude to its last measured value. Smoothly damp forecast
+time toward a 250 ms horizon, rather than projecting a momentary dip or rise
+across the full held note. Unmodeled noise/texture is
+not synthesized. The static-additive control holds partial levels steady after
+the measured boundary, distinguishing amplitude prediction from simply removing
+waveform loops.
+
+Train on at most the first 70% of sustain frames; leave a gap of twice the
+Gaussian kernel's support radius before withheld validation, so training and
+validation do not share raw audio samples. Short notes need a smaller training
+fraction to leave that gap. Compare against holding the last observed partial
+levels. This is a **short
+within-recording check**, not evidence for a correct three-second continuation.
+Final audition models fit the last 150 ms of the complete observed interval. The report exposes parameters,
+exclusions, waveform reconstruction error and source hashes in `analysis.json`.
+ADS curves are measured, not forced to fit a conventional ADSR shape. Model
+predictions are explicitly dashed and labeled; listen for missing texture,
+unnatural decay and phase warble, not just repetitive joins.
+
+### Full-bin STFT sustain / retain off-harmonic texture
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_spectral ".\experimental\outputs\bass-sample-review" ".\experimental\outputs\bass-sustain-review" --output ".\experimental\outputs\bass-spectral-review"
+```
+
+Compare the preferred source grains and previous partial synthesis against
+three full-spectrum extensions: bounded per-bin log-magnitude trends, correlated
+per-bin autoregressive texture, and phase-locked spectral-frame grains. Every
+one of the **2049 complex STFT bins**, including DC/Nyquist, is retained; no
+harmonic-only selection or 4 kHz synthesis cutoff is used. This is a matched
+24 kHz mono comparison with the earlier consensus WAV, not reconstruction of
+the original stereo/48 kHz band discarded by earlier processing.
+
+Use complete clean-sustain Hann windows (4096 samples, 128-sample hop) and
+double-precision transforms. Mean phase velocity is estimated from observed
+wrapped residuals around each bin's expected advance. Modeled texture samples
+whole measured innovation vectors to retain frequency correlations; spectral
+grains additionally lock coherent neighboring-bin phase to local spectral
+peaks. Per-bin magnitudes are bounded to the observed range plus/minus 3 dB.
+All bins remain present, including diffuse/noisy ones. Sixty-four constrained
+inverse/forward-STFT projection passes refine magnitude consistency while
+retaining observed complex frames.
+
+The offline report has five matched-gain audition versions, full-band
+spectrograms, an inspector for **any bin**, source ADS/release plots, processing
+diagnostics, and downloadable complex128 source/target/realized NPZ arrays.
+The unchanged-source inverse-STFT error checks reconstruction, not future
+sound accuracy. The magnitude-target error measures realization of proposed
+spectra, not a ground-truth held note. Noise is stochastic and longer musical
+evolution is still unknown; listen for phase smear, metallic resonances and
+retained bleed. Prior reports, source media/MIDI and sampler exports stay intact.
+
+## Other-stem short-note sampling / first three bars
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_other "C:\Users\steve\Music\2026-11-15 Glowing Glass Project\Flux Dark" --output ".\experimental\outputs\other-spectral-review"
+```
+
+This separate, read-only experiment uses the saved **resolved** notes of the
+`other` track whose onsets are in bars 1-3. The source interval comes from the
+project's exact meter, offset and timing anchors; samples and training data never
+come from later bars. The bass reports and sampler package are not overwritten.
+The output directory must be new and outside the source project/media.
+
+Short notes need **1024-sample Hann windows and 32-sample hops** at 24 kHz
+(42.7 ms windows, 513 bins through 12 kHz). These preserve all available frequency
+bins but trade frequency resolution for uncontaminated temporal support.
+Mono/downsampled analysis does not retain native stereo or the >12 kHz band.
+Every training window lies wholly after 30 ms and before the selected body end.
+Original audio is retained through 30 ms and blended to the extension by 60 ms.
+The grain and three full-bin algorithms, precision and 64 projection passes
+match the bass experiments; their original defaults remain unchanged.
+
+For each pitch, rank timing-eligible examples by harmonic ratio, then duration.
+Use consensus only with at least three same-pitch examples long enough for its
+boundary blend and complete analysis windows. Protect the first 20 ms with 5 ms
+blends and the existing 0.2 attenuation floor. Unsupported pitches use the raw
+reference, explicitly labeled; no pitch-transposed donors or silent filtering
+fallbacks are introduced. All source examples, exclusions, saved note IDs/beats,
+source hashes, original three-bar audio, envelopes, spectrograms and full-precision
+STFT arrays remain inspectable. The actual short source replaces the bass
+harmonic-only control because its envelope-validation assumptions do not fit
+these shorter, higher notes.
+
+The **150 ms release is a user-approved provisional audition setting, NOT a
+measured instrument release**. Recorded tail observations and release-fit
+exclusions are shown separately; the dashed envelope is the provisional setting.
+Bleed, beating, attack refinement and coarse spectral resolution limit prediction.
+No steady sustain or authentic future waveform can be certified from this material.
+
+## Attack-separated sustain auditions
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_attack_sustain ".\experimental\outputs\other-spectral-review" --tensor ".\experimental\outputs\other-tensor-review" --output ".\experimental\outputs\other-attack-sustain-review"
+```
+
+Six methods for E4, F-sharp4 and D5: unchanged modeled-texture and tensor
+references; late-body modeled texture; consecutive eight-frame, phase-locked
+texture; late-body waveform grains; and extend-first sustain tensor.
+All new methods preserve the same pitch-aligned source attack and exclude it
+from the reusable sustain bank. The boundary is at least 55 ms, or 25 ms after
+the first-40-ms smoothed power peak, whichever is later. Complete 1024-point
+windows must fit wholly after that boundary. Notes without twelve such windows
+are explicitly excluded rather than borrowing the attack.
+
+The extend-first model uses measured late-body frames plus individually
+extended texture tails. Each original note keeps a fixed total fitting weight:
+80% measured, 20% generated, regardless of tail length. Generated frames are
+marked in the NPZ; they are predictions, not additional recordings.
+Plots show observed power, the guarded boundary and the complete-window region.
+The 150 ms release remains provisional. No per-method peak normalization or
+generalization claim is made; source projects, media and earlier reports remain
+read-only. Frozen references retain their original onset/consensus differences.
+
+### Bass comparison
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_attack_sustain ".\experimental\outputs\bass-sample-review" --bass-spectral ".\experimental\outputs\bass-spectral-review" --output ".\experimental\outputs\bass-attack-sustain-review"
+```
+
+The same six-method comparison for E1, F-sharp1 and G1 uses frozen texture and
+waveform grains as its two references: there is no earlier bass tensor.
+Keep 4096-point / 128-hop full-spectrum analysis (2049 bins through 12 kHz).
+Protect at least 200 ms, or three fundamental cycles after the first-150-ms
+smoothed power peak, whichever is later. Use a 100 ms attack/body crossfade.
+Complete post-boundary windows remain mandatory; no attack is reused as sustain.
+The bass grain audition opts into source precision so gain restoration cannot
+quantize its protected attack differently from the spectral methods. Existing
+grain renders retain their float32 default.
+
+Use three consensus-filtered trajectories from the earlier 18 recorded notes,
+not the bleed-prone individual examples. Remove the recorded playback gain for
+loudness inference, then restore the same per-pitch comparison gain for every
+new render. One safety attenuation, based on the loudest of all six versions,
+applies equally per pitch: it is baked into new WAVs and matched through browser
+volume on the unchanged reference WAVs. Reference downloads retain their
+original levels. No method receives separate normalization.
+These three aggregate trajectories do not establish velocity-layer
+coverage. The generated-tail fitting budget remains 20% per trajectory.
+The bass tensor uses a bounded 350 ms future horizon so it actually reaches
+generated-tail observations beyond the longer STFT window.
+
+Reuse each pitch's earlier source-derived release estimate (about 137-150 ms),
+not the other stem's provisional fixed release. Preserve all earlier WAV bytes.
+Record local sample-step checks at attack/blend/extension/release transitions;
+they detect click-like discontinuities, not perceptual smoothness or authentic
+future evolution. Listening remains necessary, especially for F-sharp beating.
+
+## Decent Sampler octave / velocity generalization presets
+
+App exports enable linear pitch/velocity crossfades by default (GM drum keys
+stay separate), target -12 dBFS loud-layer sustain RMS with -1 dBFS WAV peak
+protection, and add 5.3 dB preset output compensation. They require Decent Sampler
+1.14.2+. The standalone reference exports below retain their discrete mappings
+and earlier calibration.
+
+The main app now exposes **File > Extract instrument from stem (experimental)...**
+for all stem tracks, including vocals and drums. Its isolated worker reuses these DSP helpers
+but rebuilds source observations directly from a current project-note snapshot,
+without depending on the earlier listening reports or restricting training to
+the small experiment's note/pitch/bar selections. Full-note app tensors use
+bounded-memory weighted kernel regression, while the original listening
+experiments retain their dense Gaussian-process fit. See the
+[app guide](../docs/getting-started.md#extract-an-instrument-from-a-stem-experimental)
+for scope, cancellation, resumable render caching and output layout.
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_presets --bass ".\experimental\outputs\bass-attack-sustain-review" --other ".\experimental\outputs\other-attack-sustain-review" --output ".\experimental\outputs\extend-first-fast-calibrated" --mode fast --cache ".\experimental\outputs\extend-first-render-cache"
+```
+
+Export two portable presets with 24 shared-folder WAV assets: E0-E3 bass roots
+and E3-E6 other-stem roots, each at modelled velocities 40/80/120. Map full
+octaves C0-B3 and C3-B6 with nearest roots and non-overlapping velocity zones.
+Three discrete recorded/modelled levels control loudness; `ampVelTrack=0`
+prevents additional MIDI gain from doubling the rendered velocity scaling.
+New exports calibrate each root's loudest layer to **-18 dBFS sustain RMS**
+over 3.8-6.0 seconds, with **-1 dBFS peak protection across all its layers**.
+All three layers share that root's gain: attacks, envelopes and velocity
+differences remain intact, without compression or limiting. Peak protection can
+prevent reaching the RMS target; the report identifies these roots. Preset
+volume is 1, with no extra attenuation. These are practical chosen levels, not
+an instrument-sampling industry standard. `--rms-dbfs` and `--peak-dbfs` change
+calibration without changing cached raw audio. Existing approved exports remain
+unchanged. RMS calibration is not equal perceived loudness across widely
+different pitches.
+
+**Fast is an explicit quality experiment:** four phase-consistency projection
+passes instead of 64. Compiled full-bin texture recurrence preserves the
+reference's paired stochastic innovations, clipping and phase evolution;
+normalized complex phases avoid unnecessary angle/exponential conversions.
+An equivalent centered, periodic-Hann SciPy FFT/compiled overlap-add path
+avoids importing/JIT-compiling the much broader librosa spectrum stack on a cold
+fast export. Forward/inverse transforms are checked against librosa at adaptive
+FFT sizes. Reference mode continues to use librosa.
+Fast transforms process bounded frame blocks (at most 8 MiB of real FFT input)
+and reuse the projection buffer instead of allocating full temporary transforms.
+All bins, adaptive FFT resolution and dense FFT/32 overlap remain. `--mode
+reference` retains the original NumPy recurrence and 64-pass reconstruction.
+Two workers by default use one native BLAS thread each (`--workers 1`, `2`, or `3`).
+Three simultaneous full-bin renders need more memory; use one worker on
+memory-constrained machines.
+No app integration or native Decent Sampler validation is implied.
+
+An optional `--cache` stores unscaled, crossfade-baked renders atomically per
+sample. Input/model/code hashes, dependency versions and synthesis parameters
+identify entries; mismatched inputs or synthesis settings generate different
+keys. Existing invalid entries fail explicitly rather than silently returning
+audio. Completed entries survive an interrupted export. Use a **new output
+directory** on each run, reusing the same cache to resume or recalibrate.
+Cache hits skip synthesis/loop search but still check and prepare approved
+inputs. `timings.json` records complete-builder wall time and cache hits;
+cached per-sample stage timings describe their original generation. Python
+startup/imports are excluded from builder timing and must be included in an
+external cold CLI benchmark. Inputs are saved approved models: this benchmark
+does not include producing those upstream observation arrays.
+
+Refit the saved, approved extend-first observation arrays without inventing
+new training observations. Adaptive full-band STFT sizes preserve comparable
+pitch-relative resolution after retuning donors. Unsupported canonical bands
+explicitly retain the retuned donor spectrum; they are not zero-filled evidence.
+Mark out-of-range pitch/loudness predictions in the report and sample audit.
+Bass has only three aggregate consensus trajectories, not real velocity coverage.
+
+Generate eight-second bodies, then search all late zero-crossing candidates
+for late loops of at least 2.5 seconds. Batched correlations and cached window
+energies retain the same normalized squared-difference score and 0.25 acceptance
+threshold without capping candidates. Bake one 120 ms linear loop crossfade.
+WAV `smpl` and DSP bounds share inclusive ends; DSP `loopCrossfade=0` prevents
+double crossfading. Preserve retuned attacks except a 2 ms boundary fade.
+Do not bake the audition's note-off release into a playable sample: DSP envelopes
+apply the earlier bass release estimates / provisional other-stem release.
+Fourteen-second reference previews traverse multiple loop wraps. Their envelope
+is a reference approximation, not a claim of native Decent Sampler rendering.
+
+Extract the ZIP and load either preset while keeping Samples beside it.
+All source projects, media, saved model arrays and earlier reports stay read-only.
+
+## Sparse velocity / pitch / time spectral tensor
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_tensor ".\experimental\outputs\other-spectral-review" --output ".\experimental\outputs\other-tensor-review"
+```
+
+Keep **all-bin modeled texture** as the frozen listening baseline. Its WAV bytes
+are copied unchanged, not regenerated. This follow-up uses the same saved
+first-three-bar note snapshot and stem; it does not retranscribe or edit the
+project. A new output directory outside the source and prior report is required.
+
+Onsets use positive spectral contrast at the intended pitch and up to 24
+harmonics, measured against nearby off-harmonic bands. This prevents a louder
+low-frequency bleed rise from automatically winning a broadband RMS search.
+Weak pitch contrast explicitly retains the saved onset with low weight; source
+boundary limitations and notes without complete analysis windows are reported.
+The enlarged onset inspector shows saved/RMS/pitch-aware positions, pitch-band
+and broadband envelopes, and source spectra with harmonic guides.
+
+Velocity is a **relative perceived-loudness proxy**: A-weighted spectral power
+over the first 80 ms, mapped with the existing General MIDI gain curve in
+`audio_to_midi.velocity.velocity`. It is not calibrated SPL or known strike
+velocity. Regression uses unrounded loudness dB rather than rounded MIDI values.
+Frequency-warp the complete magnitude spectrum to a common pitch-relative axis
+before pooling, so interpolating pitch does not mix unrelated fundamental peaks.
+Bins beyond a donor's Nyquist support are missing, not zero-filled observations.
+
+The sparse 3D grid has loudness, pitch and onset-relative time coordinates; each
+cell is a whole spectral vector. Stored arrays therefore also have a frequency
+axis. Gaussian-kernel regression uses 6 dB / 4 semitone / 25 ms length scales,
+ridge regularization, median/MAD winsorization, and bounded output ranges.
+Nearly equal velocities are treated as nearby noisy observations, never as
+endpoints of an unconstrained line. Source notes contribute balanced numbers of
+frames, weighted by onset contrast. Entire-note holdouts report conditional
+spectral error and frequency coverage without leaking held-out frames into fit.
+
+Model all **18 semitones D4-G5 at three loudness-quantile velocity layers**.
+Render ten original-reference comparisons and nine representative soft/middle/
+loud examples at D4, A-sharp4 and G5. The model predicts magnitude trajectories;
+carrier-backed correlated phase/magnitude innovations retain the preferred
+modeled-texture method. Unrelated complex phases are not averaged. Carrier
+attacks and any pitch transposition are explicit. The 50 ms bounded effective
+time horizon and 64 constrained STFT projections are modeling assumptions.
+No per-cell normalization erases velocity differences. The earlier approved
+150 ms release remains **provisional, not measured**.
+
+The report includes an interactive time-sliced pitch/velocity support map,
+spectral-slice inspector, enlarged onset plots, baseline/new-method players,
+and downloadable full-precision dense tensor, sparse observations/masks and
+complex STFT audition arrays. Relative latent variance is not calibrated
+confidence; holdout magnitude error is not fidelity to an unknown held note.
+
+### Five-pitch listening focus
+
+```powershell
+.\.venv\Scripts\python.exe -m experimental.sample_tensor ".\experimental\outputs\other-spectral-review" --focus --tensor ".\experimental\outputs\other-tensor-review" --output ".\experimental\outputs\other-five-pitch-review"
+```
+
+Select the five pitches with the most included tensor-training notes, breaking
+ties by lower MIDI pitch. Compare the existing tensor matched-reference render,
+frozen modeled-texture baseline, and time-domain grains. All 15 WAVs are copied
+byte-for-byte; source hashes and copied hashes are recorded. This is a lightweight
+listening view, not a refit to five pitches, new synthesis, or loudness matching.
+The earlier onset differences and provisional 150 ms release remain explicit.
+
 ## Light-theme gradient and sharpness lab
 
 Run from the repository root with the app's environment (no additional dependencies):
@@ -15,8 +414,9 @@ Use `--bar 49` or `--role bass` to inspect another bar or part.
 
 - Compare the main app's light theme (your saved gradient, three CQT bins per half
   step, no extra suppression) on the left with your experiment on the right.
-- Choose **Blue to indigo**, **Mint to teal**, or **Amber to crimson** in the
-  gradient selector. Each follows a continuous hue path, increasing saturation
+- Choose **Yellow to blue**, **Green to magenta**, or **Blue to amber** in the
+  gradient selector. Each follows a continuous 180-degree hue path (half the
+  spectrum), increasing saturation
   and decreasing lightness. Their near-black endpoints stay saturated rather
   than ending at neutral black. **HSL interpolation** preserves this trajectory
   between stops; RGB interpolation remains available for existing/custom presets.

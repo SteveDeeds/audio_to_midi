@@ -426,13 +426,21 @@ pitch is a bright horizontal band. Brightness is measured against the loudest
 moment of the whole stem, so bars where the instrument is silent stay dark
 (the spectrum appears a moment after a stem is first shown, once that level is
 measured). The chords view's pitch-class strip is scaled to the whole song the
-same way, on a 40 dB log scale so weaker chord tones still show. Blue notes are model proposals; green ones
-are yours. **Hover over a note** to see its name, the bar and beat it starts
+same way, on a 40 dB log scale so weaker chord tones still show. Notes are hollow
+rectangles so the spectrum remains visible underneath. Dashed outlines are AI
+proposals; solid outlines are confirmed, manually drawn, or imported notes.
+Unselected outlines are 2 logical pixels wide and slightly translucent; selected
+outlines are 3 logical pixels wide and opaque, keeping their dashed or solid
+pattern. AI outlines use long 8-pixel dashes with 4-pixel gaps. These dimensions
+scale with the display's pixel density. Dark themes use white outlines
+and light themes use dark outlines, with a subtle contrasting halo for visibility
+over the spectrum. A small accent-colored top-left corner marks out-of-key notes.
+**Hover over a note** to see its name, the bar and beat it starts
 on, its length and velocity.
 
-**Left-click a blue note to confirm it.** It turns green,
+**Left-click a dashed note to confirm it.** Its outline becomes solid,
 keeping its pitch, timing, and velocity, and stays visible even with **AI notes**
-set to **None**. Confirmation is saved and supports Undo/Redo; clicking a green
+set to **None**. Confirmation is saved and supports Undo/Redo; clicking a solid
 note just selects it. A click on the release edge also confirms; dragging the
 edge still resizes. Right-click and choose **Info...** to open the note dialog
 without confirming merely by opening it.
@@ -444,7 +452,7 @@ Confirmations, additions, deletions, pitch/timing/velocity/lyric edits, splits,
 joins, rests, onset edits, clears and Undo/Redo are recorded immediately, even
 before the project has been saved. In the staff view, use the note's context
 menu **Confirm note**; selecting or auditioning a staff note does not confirm it.
-The piano roll's existing blue-note click confirmation is unchanged.
+The piano roll's dashed-note click confirmation is unchanged.
 
 The versioned journal is separate from the project and disposable inference
 cache. On Windows it lives at
@@ -789,7 +797,7 @@ and labels remain readable on systems without available desktop fonts.
 |---|---|
 | Click an empty cell | Add a note using the **New note** dropdown length |
 | Drag from an empty cell | Add a note and set its length, with the end snapping to half-grid intervals |
-| Left-click a note | Select it; confirm a blue AI note as a green authored note |
+| Left-click a note | Select it; confirm a dashed AI note as a solid authored note |
 | Left-click and drag a note's body | Move its start on the selected grid and change its pitch (or drum lane), with a live preview; release to apply one undoable edit |
 | Drag a note's right edge | Change its length, snapping the end to half-grid intervals |
 | **Delete** | Reject the selected note (that pitch stays silent there) |
@@ -821,7 +829,7 @@ Simultaneous chord tones are not joined. The action is disabled on the last
 note; a join that would overwrite another same-pitch note is rejected.
 **Split note** divides at the right-click position, snapped to the selected
 grid, and is disabled if that position is not inside the note. Both results
-become green authored notes and retain the original pitch and velocity.
+become solid-outline authored notes and retain the original pitch and velocity.
 These operations support Undo/Redo.
 
 On vocals, **Edit lyric...** starts with the note's detected or edited text.
@@ -886,7 +894,7 @@ the existing background worker. Otherwise, request analysis to apply edits.
 Deleted hits remain rejected at their edited positions and still teach ADTOF's
 threshold/relabel logic. Acoustic negative propagation is deliberately disabled;
 untouched notes and absent classes are unknown, not negative examples.
-Green authored notes and rejections retain precedence over generated proposals.
+Authored notes and rejections retain precedence over generated proposals.
 Undo/Redo and saved projects replay the current corrections rather than
 accumulating stale positive fingerprints.
 
@@ -917,7 +925,7 @@ the existing background worker. Otherwise, request analysis to apply edits.
 Deleted hits remain rejected at their edited positions and still teach ADTOF's
 threshold/relabel logic. Acoustic negative propagation is deliberately disabled;
 untouched notes and absent classes are unknown, not negative examples.
-Green authored notes and rejections retain precedence over generated proposals.
+Authored notes and rejections retain precedence over generated proposals.
 Undo/Redo and saved projects replay the current corrections rather than
 accumulating stale positive fingerprints.
 
