@@ -809,6 +809,94 @@ class EditorTests(unittest.TestCase):
         window._undo()
         self.assertEqual(self.track.notes.resolved(), [confirmed])
 
+    def test_accept_all_on_screen_respects_window_filter_and_is_one_persistent_edit(self):
+        from audio_to_midi.storage import load_project
+
+        window = self.window
+        window.timeline.start, window.timeline.end = F(1), F(3)
+        spanning = Note("spanning", F(0), F(4), 60, 83, confidence=.9, lyric="hello")
+        chord = Note("chord", F(1), F(2), 64, 71, confidence=.9)
+        hidden = Note("hidden", F(1), F(2), 65, confidence=.1)
+        before = Note("before", F(0), F(1), 62, confidence=.9)
+        after = Note("after", F(3), F(4), 66, confidence=.9)
+        proposals = [spanning, chord, hidden, before, after]
+        self.track.notes.generated = proposals[:]
+        manual = self.track.notes.author(F(1), F(2), 67)
+        other_track = add_stem(window.project, self.wav, "piano")
+        other_track.notes.generated = [Note("other", F(1), F(2), 72)]
+        window.confidence_slider.setValue(50)
+        window._refresh()
+        window._select_note(manual)
+        history = len(window._history.get(self.track.id, []))
+        self.assertTrue(window.actions["accept_visible"].isEnabled())
+        window.tool_buttons["accept_visible"].click()
+        accepted = {note.pitch: note for note in self.track.notes.authored}
+        self.assertEqual(set(accepted), {60, 64, 67})
+        self.assertEqual((accepted[60].start, accepted[60].end, accepted[60].velocity, accepted[60].lyric),
+                         (F(0), F(4), 83, "hello"))
+        self.assertEqual(accepted[64].velocity, 71)
+        self.assertEqual(accepted[67], manual)
+        self.assertEqual(window.timeline.selected, manual)
+        self.assertEqual(self.track.notes.generated, proposals)
+        self.assertFalse(other_track.notes.authored)
+        self.assertEqual(len(window._history[self.track.id]), history + 1)
+        self.assertFalse(window.actions["accept_visible"].isEnabled())
+        identity = window.feedback.context(window.project, self.track)["identity_sha256"]
+        examples = window.feedback.examples(window.project.id, self.track.id, identity)
+        self.assertEqual({e["pitch"]: e["label"] for e in examples}, {60: 1, 64: 1})
+        window._confirm_visible_notes()
+        self.assertIn("No AI notes", window.status.text())
+        self.assertEqual(len(window._history[self.track.id]), history + 1)
+        window._undo()
+        self.assertEqual(self.track.notes.authored, [manual])
+        self.assertFalse(window.feedback.examples(window.project.id, self.track.id, identity))
+        window._redo()
+        self.assertEqual({n.pitch for n in self.track.notes.authored}, {60, 64, 67})
+        self.assertEqual({e["pitch"]: e["label"] for e in window.feedback.examples(
+            window.project.id, self.track.id, identity)}, {60: 1, 64: 1})
+        window.confidence_slider.setValue(0)
+        window.folder = self.root / "project"
+        window._save()
+        self.assertEqual(load_project(window.folder).track(self.track.id).notes.resolved(),
+                         self.track.notes.authored)
+        window._remove_note(accepted[64])
+        self.assertEqual({e["pitch"]: e["label"] for e in window.feedback.examples(
+            window.project.id, self.track.id, identity)}, {60: 1, 64: 0})
+
+    def test_accept_all_on_screen_records_each_drum_and_rolls_back_feedback_failure(self):
+        window = self.window
+        self.track.role, self.track.model = "drums", "drum_onsets"
+        proposals = [Note("kick", F(0), F(1), 36, confidence=.8),
+                     Note("snare", F(0), F(1), 38, confidence=.8)]
+        self.track.notes.generated = proposals
+        window._refresh()
+        with patch.object(window.feedback, "record", side_effect=FeedbackError("disk full")):
+            with self.assertRaisesRegex(FeedbackError, "rolled back"):
+                window._confirm_visible_notes()
+        self.assertFalse(self.track.notes.authored)
+        self.assertFalse(self.track.training)
+        self.assertFalse(window._history.get(self.track.id))
+        self.assertEqual(self.track.notes.generated, proposals)
+        window._confirm_visible_notes()
+        self.assertEqual({n.pitch for n in self.track.notes.authored}, {36, 38})
+        self.assertEqual({r["pitch"] for r in self.track.training if r["domain"] == "drum" and r["keep"]},
+                         {36, 38})
+        window._undo()
+        self.assertFalse(self.track.notes.authored)
+        self.assertFalse(self.track.training)
+
+    def test_accept_all_on_screen_is_disabled_without_an_editable_track_window(self):
+        window = self.window
+        self.assertFalse(window.actions["accept_visible"].isEnabled())
+        self.track.notes.generated = [Note("ai", F(0), F(1), 60)]
+        window._refresh()
+        self.assertTrue(window.actions["accept_visible"].isEnabled())
+        window.workspace_tabs.setCurrentIndex(0)
+        self.assertFalse(window.actions["accept_visible"].isEnabled())
+        window.workspace_tabs.setCurrentIndex(1)
+        window.tracks.setCurrentIndex(window.tracks.findData("__mix__"))
+        self.assertFalse(window.actions["accept_visible"].isEnabled())
+
     def test_right_click_note_selects_without_confirming_and_offers_note_actions(self):
         from PySide6.QtCore import QPoint
         from PySide6.QtTest import QTest
@@ -991,7 +1079,7 @@ class EditorTests(unittest.TestCase):
         ident = self.window._cqt_identity(str(self.wav))
         self.window._references.clear()
         self.window._reference_jobs.clear()
-        with patch("audio_to_midi.ui.song_overview_levels", side_effect=ValueError("invalid audio")), \
+        with patch("audio_to_midi.ui.song_overviews", side_effect=ValueError("invalid audio")), \
                 patch("audio_to_midi.ui.threading.Thread") as thread:
             thread.side_effect = lambda **kwargs: SimpleNamespace(start=kwargs["target"])
             self.window._request_reference(ident)
@@ -1802,10 +1890,11 @@ class EditorTests(unittest.TestCase):
     def test_menu_bar_and_gating(self):
         window = self.window
         self.assertEqual([a.text().replace("&", "") for a in window.menuBar().actions()],
-                         ["File", "Edit", "View", "Transcription", "Help"])
-        self.assertEqual([window.tracks.itemText(i) for i in range(window.tracks.count())], ["bass"])
-        for name in ("detect", "separate", "import_stems", "chords", "clear_pins"):
+                         ["File", "Edit", "Track", "View", "Transcription", "Help"])
+        self.assertEqual([window.tracks.itemText(i) for i in range(window.tracks.count())], ["Bass (bass)"])
+        for name in ("detect", "separate", "chords", "clear_pins"):
             self.assertFalse(window.actions[name].isEnabled(), name)
+        self.assertTrue(window.actions["import_stems"].isEnabled())
         self.assertTrue(window.actions["analyze"].isEnabled())
         self.assertIn("mix", window.actions["detect"].toolTip())
         self._mix_only()
@@ -1815,6 +1904,452 @@ class EditorTests(unittest.TestCase):
         for name in ("separate", "import_stems", "chords"):
             self.assertTrue(window.actions[name].isEnabled(), name)  # the original mix is enough
         self.assertIn("Mix \u2713", window.stages.text())
+
+    def test_named_track_management_keeps_identity_notes_and_media(self):
+        from audio_to_midi.storage import load_project
+
+        window = self.window
+        second = add_stem(window.project, self.wav, "bass", name="Bass DI")
+        second.notes.author(F(0), F(1), 43)
+        window._sync_tracks()
+        window._select_track(second.id)
+        with patch("audio_to_midi.ui.QInputDialog.getText", return_value=("Bass amp", True)):
+            window._rename_track()
+        window._move_track(-1)
+        self.assertIs(window.active, second)
+        self.assertIs(window.project.tracks[0], second)
+        self.assertEqual(second.notes.resolved()[0].pitch, 43)
+        window.folder = self.root / "project"
+        window._save()
+        loaded = load_project(window.folder)
+        self.assertEqual([(t.id, t.name) for t in loaded.tracks],
+                         [(second.id, "Bass amp"), (self.track.id, "")])
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            window._remove_track()
+        self.assertEqual([t.id for t in window.project.tracks], [self.track.id])
+        self.assertTrue(Path(second.audio_path).is_file())
+
+    def test_repeated_type_import_adds_tracks_without_overwriting(self):
+        from PySide6.QtWidgets import QDialog
+        from audio_to_midi.ui import StemImportDialog
+
+        window = self.window
+        window.project.mix_path = str(self.wav)
+        window.folder = self.root / "project"
+        before = deepcopy(self.track)
+        def accept(dialog):
+            dialog.names[0].setText("Bass DI")
+            dialog.names[1].setText("Bass amp")
+            return QDialog.DialogCode.Accepted
+        with patch("audio_to_midi.ui.QFileDialog.getOpenFileNames",
+                   return_value=([str(self.wav), str(self.wav)], "")), \
+                patch.object(StemImportDialog, "exec", new=accept):
+            window._import_stems()
+        self.assertEqual(self.track, before)
+        self.assertEqual([t.name for t in window.project.tracks], ["", "Bass DI", "Bass amp"])
+        self.assertEqual(len({t.id for t in window.project.tracks}), 3)
+
+    def test_tracks_view_renders_cqt_and_selects_seeks_and_opens_editor(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtTest import QTest
+
+        window = self.window
+        second = add_stem(window.project, self.wav, "bass", name="Bass DI")
+        window._sync_tracks()
+        ident = (*window._cqt_identity(str(self.wav)), window.project.grid)
+        window._track_overview_ready(ident, np.ones((88, 8), dtype=np.float32) * .7, 2)
+        window.show()
+        window.workspace_tabs.setCurrentIndex(0)
+        self.app.processEvents()
+        view = window.tracks_view
+        self.assertEqual(window.pages.currentWidget(), view)
+        self.assertTrue(window.staff_panel.isHidden())
+        self.assertFalse(view.grab().isNull())
+        self.assertIn(ident, view.images)
+        point = QPoint(view.LABEL_WIDTH + 100, view.HEADER_HEIGHT + view.ROW_HEIGHT + 20)
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertIs(window.active, second)
+        self.assertGreater(window.play_cursor, 0)
+        self.assertEqual(view.playhead, window.play_cursor)
+        self.assertFalse(window.debounce.isActive())
+        QTest.mouseDClick(view.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertEqual(window.workspace_tabs.currentIndex(), 1)
+        self.assertEqual(window.pages.currentWidget(), window.timeline)
+        self.assertIs(window.active, second)
+
+    def test_tracks_view_only_requests_visible_lanes_and_bounds_image_cache(self):
+        window = self.window
+        for i in range(100):
+            add_stem(window.project, self.wav, "other", name=f"Other {i}")
+        window._sync_tracks()
+        window.show()
+        window.workspace_tabs.setCurrentIndex(0)
+        self.app.processEvents()
+        view = window.tracks_view
+        self.assertLess(len(view.visible_rows()), len(window.project.tracks))
+        first = view.visible_rows()[0][0]
+        view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
+        self.app.processEvents()
+        self.assertNotEqual(view.visible_rows()[0][0], first)
+        self.assertIn(window.project.tracks[-1].id, [row[0] for row in view.visible_rows()])
+        for i in range(50):
+            view.set_overview(f"file-{i}", (i,), np.ones((88, 10), dtype=np.float32), 2)
+        self.assertLess(len(view.images), 50)
+        self.assertIn((49,), view.images)
+        self.assertNotIn((0,), view.images)
+
+    def test_beat_preview_redraws_on_timing_edits_and_rejects_late_old_grid(self):
+        from audio_to_midi.timebase import Grid
+
+        window = self.window
+        window.show()
+        window.workspace_tabs.setCurrentIndex(0)
+        self.app.processEvents()
+        old_ident = (*window._cqt_identity(str(self.wav)), window.project.grid)
+        window._track_overview_ready(old_ident, np.ones((88, 8), dtype=np.float32), 2)
+        window.project.grid = Grid(bpm=60, offset_seconds=.125)
+        ident = (*old_ident[:3], window.project.grid)
+        with patch.object(window, "_request_reference") as request:
+            window._load_track_overviews()
+            request.assert_called_once_with(ident)
+            self.assertEqual(window.tracks_view.identities[str(self.wav)], ident)
+            window._track_overview_ready(old_ident, np.ones((88, 8), dtype=np.float32), 2)
+            self.assertEqual(window.tracks_view.identities[str(self.wav)], ident)
+            window._track_overview_ready(ident, np.ones((88, 5), dtype=np.float32), 2)
+            request.reset_mock()
+            window._load_track_overviews()
+            request.assert_not_called()
+        self.assertEqual(window.tracks_view.images[ident][0].width(), 5)
+
+    def test_beat_preview_rendering_uses_actual_cell_durations_in_a_tempo_map(self):
+        from audio_to_midi.timebase import Grid
+        from audio_to_midi.tracks_view import TracksView
+        from audio_to_midi.spectrogram import colorize
+
+        view = TracksView()
+        self.addCleanup(view.deleteLater)
+        self.addCleanup(view.close)
+        project = deepcopy(self.window.project)
+        project.grid = Grid(anchors=((0., F(0)), (1., F(4)), (3., F(8))))
+        view.set_project(project, "__mix__", self.track.id, 0, 3)
+        view.resize(900, 200)
+        levels = np.zeros((88, 16), dtype=np.float32)
+        levels[:, 8:] = 1
+        view.set_overview(str(self.wav), ("beat-preview",), levels, 3, grid=project.grid)
+        view.show()
+        self.app.processEvents()
+        image = view.viewport().grab().toImage()
+        width = view.viewport().width() - view.LABEL_WIDTH
+        y = view.HEADER_HEIGHT + view.ROW_HEIGHT // 2
+        expected = colorize(np.array([[0, 1]], dtype=np.float32))[0]
+        for seconds, column in ((.8, 0), (1.2, 1), (2.8, 1)):
+            with self.subTest(seconds=seconds):
+                x = round(view.LABEL_WIDTH + seconds / 3 * width)
+                color = image.pixelColor(x, y)
+                self.assertEqual((color.red(), color.green(), color.blue()), tuple(expected[column]))
+
+    def test_tracks_tab_returns_from_chords_without_changing_timing(self):
+        from audio_to_midi.ui import CHORDS, MIX
+
+        window = self.window
+        window.project.mix_path = str(self.wav)
+        grid = window.project.grid
+        window._sync_tracks()
+        window._select_track(CHORDS)
+        self.assertEqual(window.pages.currentWidget(), window.chord_view)
+        self.assertEqual(window.workspace_tabs.currentIndex(), 1)
+        window.workspace_tabs.setCurrentIndex(0)
+        self.assertEqual(window.view, MIX)
+        self.assertEqual(window.pages.currentWidget(), window.tracks_view)
+        self.assertEqual(window.project.grid, grid)
+
+    def test_export_scope_selects_one_of_repeated_names_and_types(self):
+        window = self.window
+        second = add_stem(window.project, self.wav, "bass")
+        window._sync_tracks()
+        def pick(parent, title, label, choices, **kwargs):
+            return choices[2], True
+        with patch("audio_to_midi.ui.QInputDialog.getItem", side_effect=pick), \
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            selected, include_chords, partial = window._export_scope("Export", "MIDI")
+        self.assertEqual([t.id for t in selected], [second.id])
+        self.assertFalse(include_chords)
+        self.assertTrue(partial)
+
+    def test_cqt_jobs_are_serial_and_failed_previews_can_be_retried(self):
+        self.wait_cqt()
+        window = self.window
+        source = self.root / "other.wav"
+        sf.write(source, np.zeros(16000), 8000)
+        add_stem(window.project, source, "other")
+        first = (*window._cqt_identity(str(self.wav)), window.project.grid)
+        second = (*window._cqt_identity(str(source)), window.project.grid)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def compute(path, grid, **kwargs):
+            calls.append(path)
+            entered.set()
+            release.wait(5)
+            return 1., np.ones((88, 20), dtype=np.float32), np.ones((88, 8), dtype=np.float32), 2.
+        with patch("audio_to_midi.ui.song_overviews", side_effect=compute):
+            window._request_reference(first)
+            try:
+                self.assertTrue(entered.wait(5))
+                window._request_reference(second)
+                window._request_reference(second)
+                self.assertEqual(len(window._reference_jobs), 1)
+                self.assertEqual(window._reference_queue, [second])
+                self.assertEqual(calls, [str(self.wav)])
+            finally:
+                release.set()
+                deadline = time.monotonic() + 10
+                while (window._reference_jobs or window._reference_queue) and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(.005)
+        self.assertEqual(calls, [str(self.wav), str(source)])
+        self.assertFalse(window._reference_jobs)
+        window._reference_failed(second, "test failure")
+        self.assertIn("test failure", window.status.text())
+        with patch.object(window, "_start_reference") as start:
+            window._request_reference(second)
+            start.assert_not_called()
+            window._retry_cqt()
+            window._request_reference(second)
+            start.assert_called()
+        window._reference_queue.clear()
+
+    def test_individual_midi_export_handles_more_than_fifteen_pitched_tracks(self):
+        import mido
+
+        window = self.window
+        for i in range(20):
+            track = add_stem(window.project, self.wav, "other", name="Same name")
+            track.notes.author(F(0), F(1), 60 + i)
+        with patch.object(window, "_export_scope", return_value=(window.project.tracks, False, True)), \
+                patch("audio_to_midi.ui.QFileDialog.getExistingDirectory", return_value=str(self.root)):
+            window._export_individual()
+        folder = next(self.root.glob("MIDI-tracks-*"))
+        outputs = sorted(folder.glob("*.mid"))
+        self.assertEqual(len(outputs), 21)
+        self.assertEqual(
+            [m.note for path in outputs for lane in mido.MidiFile(path).tracks
+             for m in lane if m.type == "note_on"], list(range(60, 80)))
+
+    def test_reseparation_only_replaces_owned_tracks(self):
+        window = self.window
+        window.project.mix_path = str(self.wav)
+        window.folder = self.root / "project"
+        manual = deepcopy(self.track)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                patch("audio_to_midi.provision.missing", return_value=[]), \
+                patch("audio_to_midi.pipeline.ArtifactStore") as factory, \
+                patch.object(window, "_run") as run:
+            factory.return_value.output.return_value = self.wav
+            window._separate()
+            run.call_args.args[1]({"id": "first"})
+            self.assertEqual(self.track, manual)
+            self.assertEqual(len(window.project.tracks), 7)
+            owned = window.project.stages["preparation"]["tracks"]
+            bass = window.project.track(owned["bass"])
+            bass.notes.author(F(0), F(1), 40)
+            window._separate()
+            run.call_args.args[1]({"id": "second"})
+        self.assertEqual(len(window.project.tracks), 7)
+        self.assertEqual(self.track, manual)
+        self.assertEqual(bass.notes.resolved()[0].pitch, 40)
+        self.assertEqual(window.project.stages["preparation"]["tracks"], owned)
+
+    def test_import_stems_without_mix_creates_persistent_reference(self):
+        from audio_to_midi.storage import load_project
+        from audio_to_midi.ui import QFileDialog, StemImportDialog
+        from PySide6.QtWidgets import QDialog
+
+        window = self.window
+        window.project.tracks.clear()
+        window.folder = self.root / "project"
+        window.folder.mkdir()
+        piano = self.root / "piano.wav"
+        sf.write(piano, np.full(8000, .2), 8000)
+        def accept(dialog):
+            dialog.offsets[1].setValue(.5)
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(self.wav), str(piano)], "")), \
+                patch.object(StemImportDialog, "exec", new=accept), \
+                patch.object(QMessageBox, "question", side_effect=AssertionError("Unexpected confirmation")), \
+                patch.object(window, "_detect"):
+            window._import_stems()
+        self.assertEqual({track.role for track in window.project.tracks}, {"bass", "piano"})
+        self.assertTrue(window.project.stages["stem_reference"]["generated"])
+        self.assertEqual(window.tracks.itemText(0), "Mix (generated reference)")
+        self.assertAlmostEqual(sf.info(window.project.mix_path).duration, 2)
+        piano_track = next(track for track in window.project.tracks if track.role == "piano")
+        data, _ = sf.read(piano_track.audio_path)
+        self.assertTrue(np.all(data[:4000] == 0))
+        window._save()
+        self.wav.unlink()
+        piano.unlink()
+        loaded = load_project(window.folder)
+        self.assertTrue(Path(loaded.mix_path).is_file())
+        self.assertTrue(all(Path(track.audio_path).is_file() for track in loaded.tracks))
+
+    def test_recorded_take_is_saved_as_an_aligned_stem(self):
+        from audio_to_midi.ui import QInputDialog
+        from PySide6.QtWidgets import QDialog
+
+        window = self.window
+        self._mix_only(seconds=2.0)
+        existing = add_stem(window.project, Path(window.project.mix_path), "vocals", name="Original vocal")
+        before = deepcopy(existing)
+        dialog = SimpleNamespace(
+            exec=lambda: QDialog.DialogCode.Accepted,
+            audio=lambda: np.full(16000, .1, dtype=np.float32),
+            rate=8000,
+            latency=SimpleNamespace(value=lambda: 25.0, valueChanged=SimpleNamespace(connect=lambda callback: None)),
+        )
+        with patch.object(QInputDialog, "getItem", return_value=("vocals", True)), \
+                patch("audio_to_midi.recording.RecordStemDialog", return_value=dialog) as factory:
+            factory.DialogCode = QDialog.DialogCode
+            window._record_stem()
+        self.assertEqual(window.active.role, "vocals")
+        self.assertEqual(sf.info(window.active.audio_path).frames, 16000)
+        self.assertEqual(float(window.settings.value("recording/latency_ms")), 25.0)
+        self.assertEqual(existing, before)
+        self.assertEqual(len(window.project.tracks), 2)
+        window._save()
+        from audio_to_midi.storage import load_project
+        self.assertEqual(load_project(window.folder).tracks[0].role, "vocals")
+
+    def test_recording_settings_survive_cancel_after_calibration(self):
+        from PySide6.QtWidgets import QDialog, QDoubleSpinBox
+        from audio_to_midi.ui import QInputDialog
+
+        window = self.window
+        self._mix_only(seconds=2.0)
+        latency = QDoubleSpinBox()
+        latency.setRange(-1000, 1000)
+        dialog = SimpleNamespace(latency=latency)
+
+        def cancel():
+            latency.setValue(47.5)
+            return QDialog.DialogCode.Rejected
+
+        dialog.exec = cancel
+        with patch.object(QInputDialog, "getItem", return_value=("vocals", True)), \
+                patch("audio_to_midi.recording.RecordStemDialog", return_value=dialog) as factory:
+            factory.DialogCode = QDialog.DialogCode
+            window._record_stem()
+        self.assertEqual(float(window.settings.value("recording/latency_ms")), 47.5)
+        self.assertIs(factory.call_args.args[-1], window.actions["metronome"])
+        self.assertEqual(window.project.tracks, [])
+
+    def test_import_short_stem_into_mix_and_audition_alignment(self):
+        from audio_to_midi.ui import QFileDialog, StemImportDialog
+        from PySide6.QtWidgets import QDialog
+
+        window = self.window
+        reference = self._mix_only(seconds=2.0)
+        source = self.root / "short-vocal.wav"
+        sf.write(source, np.full(4000, .4), 8000)
+        def accept(dialog):
+            dialog.offsets[0].setValue(.25)
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(source)], "")), \
+                patch.object(StemImportDialog, "exec", new=accept), \
+                patch.object(QMessageBox, "question", side_effect=AssertionError("Unexpected confirmation")):
+            window._import_stems()
+        self.assertEqual(window.project.mix_path, str(reference))
+        data, _ = sf.read(window.active.audio_path)
+        self.assertEqual(len(data), 16000)
+        self.assertTrue(np.all(data[:2000] == 0))
+        np.testing.assert_allclose(data[2000:6000], .4, atol=.001)
+        self.assertTrue(np.all(data[6000:] == 0))
+        played = []
+        window.preview = SimpleNamespace(
+            play_audio=lambda audio, rate: played.append((audio, rate)),
+            stop=lambda: None, close_port=lambda: None,
+        )
+        window._compare_stem()
+        self.assertEqual(played[0][0].shape, (16000, 2))
+        self.assertGreater(played[0][0][3000, 0], played[0][0][3000, 1])
+        self.assertEqual(played[0][1], 8000)
+        window._stop()
+
+    def test_stem_import_table_allows_repeated_types_and_requires_names(self):
+        from PySide6.QtWidgets import QDialogButtonBox
+        from audio_to_midi.dialogs import StemImportDialog
+
+        entries = [(self.root / "bass.wav", "bass"), (self.root / "bass2.wav", "bass"),
+                   (self.root / "unknown.wav", None)]
+        dialog = StemImportDialog(self.window, entries)
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual([dialog.table.item(i, 0).text() for i in range(3)],
+                         ["bass.wav", "bass2.wav", "unknown.wav"])
+        self.assertEqual([offset.value() for offset in dialog.offsets], [0, 0, 0])
+        ok = dialog.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.assertFalse(ok.isEnabled())
+        self.assertIn("Choose a part", dialog.notice.text())
+        self.assertIn("new track", dialog.notice.text())
+        dialog.roles[2].setCurrentIndex(dialog.roles[2].findData("vocals"))
+        self.assertTrue(ok.isEnabled())
+        dialog.names[0].setText(" ")
+        self.assertFalse(ok.isEnabled())
+        dialog.names[0].setText("Bass DI")
+        dialog.roles[1].setCurrentIndex(dialog.roles[1].findData("guitar"))
+        self.assertTrue(ok.isEnabled())
+        dialog.offsets[1].setValue(-.125)
+        self.assertEqual(dialog.values(), [(entries[0][0], "bass", 0.0),
+                                           (entries[1][0], "guitar", -.125),
+                                           (entries[2][0], "vocals", 0.0)])
+        dialog.roles[0].setCurrentIndex(dialog.roles[0].findData("piano"))
+        self.assertNotIn("Replacing", dialog.notice.text())
+
+    def test_cancel_stem_import_leaves_project_unchanged(self):
+        from PySide6.QtWidgets import QDialog
+        from audio_to_midi.ui import QFileDialog, StemImportDialog
+
+        self._mix_only(seconds=2.0)
+        before = deepcopy(self.window.project)
+        with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(self.wav)], "")), \
+                patch.object(StemImportDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+            self.window._import_stems()
+        self.assertEqual(self.window.project, before)
+
+    def test_stem_import_table_accepts_with_one_ok(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+        from audio_to_midi.dialogs import StemImportDialog
+
+        dialog = StemImportDialog(self.window, [(self.wav, "bass")])
+        self.addCleanup(dialog.deleteLater)
+        QTimer.singleShot(0, dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).click)
+        self.assertEqual(dialog.exec(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dialog.values(), [(self.wav, "bass", 0.0)])
+
+    def test_explicit_audio_replacement_preserves_selected_track_edits(self):
+        from PySide6.QtWidgets import QDialog
+        from audio_to_midi.ui import QFileDialog, StemImportDialog
+
+        window = self.window
+        self._mix_only(seconds=2.0)
+        original = add_stem(window.project, self.wav, "bass")
+        original.notes.author(F(0), F(1), 60)
+        original.notes.generated.append(Note("old", F(1), F(2), 62))
+        untouched = add_stem(window.project, self.wav, "bass", name="Do not replace")
+        window._sync_tracks()
+        window._select_track(original.id)
+        replacement = self.root / "bass-replacement.wav"
+        sf.write(replacement, np.full(16000, .2), 8000)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(replacement), "")), \
+                patch.object(StemImportDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
+                patch.object(QMessageBox, "question", side_effect=AssertionError("Unexpected confirmation")):
+            window._replace_track_audio()
+        self.assertNotEqual(original.audio_path, str(self.wav))
+        self.assertEqual(len(original.notes.authored), 1)
+        self.assertEqual(original.notes.generated, [])
+        self.assertEqual(untouched.audio_path, str(self.wav))
+        self.assertEqual(len(window.project.tracks), 2)
 
     def test_mix_view_pins_count_bars(self):
         from audio_to_midi.beats import Beat
@@ -2982,7 +3517,12 @@ class EditorTests(unittest.TestCase):
             QTest.mouseClick(timeline, left, none, header(2))
         choice = timeline.drum_choice
         self.assertEqual(choice.currentData(), 49)
-        self.assertEqual(choice.findData(38), -1, "other lanes' outputs cannot be selected")
+        occupied = choice.model().item(choice.findData(38))
+        self.assertFalse(occupied.font().italic())
+        self.assertFalse(occupied.flags() & Qt.ItemFlag.ItemIsEnabled)
+        current = choice.model().item(choice.currentIndex())
+        self.assertTrue(current.font().bold())
+        self.assertFalse(current.font().italic())
         index = choice.findData(51)
         choice.setCurrentIndex(index)
         choice.activated.emit(index)
@@ -3121,6 +3661,33 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(info.pitch_value(), 42)
         info.close()
 
+    def test_drum_pitch_popup_is_wide_enough_to_show_full_names(self):
+        from PySide6.QtWidgets import QComboBox
+        from audio_to_midi.drum_lanes import drum_name, lanes_for
+
+        choice = self.window.timeline.drum_choice
+        drums = add_stem(self.window.project, self.wav, "drums")
+        self.window._sync_tracks()
+        self.window.tracks.setCurrentIndex(self.window.tracks.findData(drums.id))
+        choice = self.window.timeline.drum_choice
+        with patch.object(QComboBox, "showPopup"):
+            self.window.timeline._show_drum_choice(lanes_for(drums)[0].id)
+        self.assertEqual(choice.count(), 128)
+        occupied = choice.model().item(choice.findData(lanes_for(drums)[1].pitch))
+        self.assertFalse(occupied.font().italic())
+        self.assertFalse(occupied.flags() & Qt.ItemFlag.ItemIsEnabled)
+        self.assertTrue(choice.model().item(choice.currentIndex()).font().bold())
+        expected_width = max(
+            choice.fontMetrics().horizontalAdvance(choice.itemText(index))
+            for index in range(choice.count())
+        )
+        with patch.object(QComboBox, "showPopup"):
+            choice.showPopup()
+        self.assertGreaterEqual(
+            choice.view().minimumWidth(),
+            expected_width + choice.view().verticalScrollBar().sizeHint().width(),
+        )
+
     def test_builtin_preview_renders_notes_at_their_grid_time(self):
         from PySide6.QtCore import QSettings
 
@@ -3185,6 +3752,169 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual(window.timeline.playhead, 2.0)
                 self.assertIsNone(window._clock)
         window._stop()
+
+    def test_transport_pause_resume_seek_and_stop_preserve_the_run_start(self):
+        window, played = self.window, []
+        window.preview = SimpleNamespace(
+            play_audio=lambda stereo, rate: played.append(stereo),
+            stop=lambda: None, close_port=lambda: None,
+        )
+        window._seek_cursor(.2)
+        with patch("audio_to_midi.ui.time.monotonic", return_value=100):
+            window._play_toggle()
+        window._update_actions()
+        self.assertEqual(window.tool_buttons["play"].text(), "Pause")
+        with patch("audio_to_midi.ui.time.monotonic", return_value=100.25):
+            window._play_toggle()
+        self.assertIsNone(window._clock)
+        self.assertAlmostEqual(window.play_cursor, .45)
+        self.assertEqual(window.tool_buttons["play"].text(), "Play")
+        with patch("audio_to_midi.ui.time.monotonic", return_value=200):
+            window._play_toggle()
+            window._seek_cursor(1.2)
+            window.speed_choice.setCurrentIndex(3)
+        self.assertEqual(window._clock[1:], (1.2, 2., .5))
+        with patch("audio_to_midi.ui.time.monotonic", return_value=200.4):
+            window.actions["stop"].trigger()
+        self.assertIsNone(window._clock)
+        self.assertAlmostEqual(window.play_cursor, .2)
+        self.assertIsNone(window._run_start)
+        self.assertEqual(len(played), 4)
+
+    def test_transport_bar_steps_follow_tempo_map_and_song_start_ignores_offset(self):
+        from audio_to_midi.timebase import Grid
+
+        window = self.window
+        window.project.grid = Grid(120, anchors=((.2, F(0)), (.8, F(4)), (1.8, F(8))))
+        window._set_play_cursor(.5)
+        window._step_bar(1)
+        self.assertAlmostEqual(window.play_cursor, 1.3)
+        window._step_bar(-1)
+        self.assertAlmostEqual(window.play_cursor, .5)
+        window._song_start()
+        self.assertEqual(window.play_cursor, 0)
+        self.assertIn("00:00.000", window.transport_position.text())
+
+    def test_transport_loop_is_bounded_repeats_at_speed_and_seeks_without_stopping(self):
+        window, played = self.window, []
+        window.preview = SimpleNamespace(
+            play_loop=lambda stereo, rate, **kw: played.append((stereo, rate, kw)),
+            stop=lambda: None, close_port=lambda: None,
+        )
+        window._set_play_cursor(.25)
+        window._set_loop_point(False)
+        window._set_play_cursor(1.25)
+        window._set_loop_point(True)
+        window.actions["loop"].setChecked(True)
+        window.speed_choice.setCurrentIndex(3)
+        window._set_play_cursor(.75)
+        with patch("audio_to_midi.ui.time.monotonic", return_value=100):
+            window._play()
+        stereo, rate, options = played[-1]
+        self.assertEqual((len(stereo), rate, options["start_frame"]), (16000, 8000, 8000))
+        with patch("audio_to_midi.ui.time.monotonic", return_value=100.4):
+            window.actions["metronome"].trigger()
+        self.assertGreater(np.abs(played[-1][0]).max(), 0)
+        with patch("audio_to_midi.ui.time.monotonic", return_value=101.2):
+            self.assertAlmostEqual(window._now(), .35)
+            window._tick()
+        with patch("audio_to_midi.ui.time.monotonic", return_value=102):
+            window._seek_cursor(1.)
+        self.assertIsNotNone(window._clock)
+        self.assertEqual(played[-1][2]["start_frame"], 12000)
+        with patch("audio_to_midi.ui.time.monotonic", return_value=102.6):
+            self.assertAlmostEqual(window._now(), .3)
+            window._transport_stop()
+        self.assertEqual(window.play_cursor, .75)
+        self.assertEqual(len(played), 3)
+
+    def test_transport_loop_external_midi_clips_notes_and_honors_latency(self):
+        window, played = self.window, []
+        self.track.notes.author(F(0), F(4), 60)
+        window.sound_device, window.latency_ms = "Test MIDI", 100
+        window.preview = SimpleNamespace(
+            play_loop=lambda stereo, rate, **kw: played.append((stereo, rate, kw)),
+            play_with_midi=lambda *args: None,
+            stop=lambda: None, close_port=lambda: None,
+        )
+        window._set_play_cursor(.25)
+        window._set_loop_point(False)
+        window._set_play_cursor(1.25)
+        window._set_loop_point(True)
+        window.actions["loop"].setChecked(True)
+        with patch("audio_to_midi.ui.time.monotonic", return_value=100):
+            window._play()
+        stereo, rate, options = played[-1]
+        self.assertEqual((len(stereo), rate), (8000, 8000))
+        self.assertEqual(options["notes"], [(0., 1., 60, 100)])
+        self.assertEqual((options["device"], options["latency_seconds"]), ("Test MIDI", .1))
+        with patch("audio_to_midi.ui.time.monotonic", return_value=101.35):
+            self.assertAlmostEqual(window._now(), .5)
+        window._clear_loop()
+        self.assertFalse(window.actions["loop"].isChecked())
+        self.assertIsNone(window._loop_clock)
+
+    def test_transport_loop_rejects_reversed_short_and_out_of_source_regions(self):
+        window = self.window
+        window._set_play_cursor(1)
+        window._set_loop_point(False)
+        window._set_play_cursor(.5)
+        with self.assertRaisesRegex(ValueError, "later"):
+            window._set_loop_point(True)
+        window._set_play_cursor(1.05)
+        with self.assertRaisesRegex(ValueError, "0.1 seconds"):
+            window._set_loop_point(True)
+        window._set_play_cursor(3)
+        window._set_loop_point(True)
+        window.actions["loop"].setChecked(True)
+        with self.assertRaisesRegex(ValueError, "beyond"):
+            window._play()
+        self.assertIsNone(window._clock)
+        window._reset_state()
+        self.assertIsNone(window._loop_in)
+        self.assertIsNone(window._loop_out)
+        self.assertFalse(window.actions["loop"].isChecked())
+
+    def test_transport_tapping_disables_controls_and_loop_playback(self):
+        window, played = self.window, []
+        window.preview = SimpleNamespace(
+            play_audio=lambda stereo, rate: played.append(stereo),
+            stop=lambda: None, close_port=lambda: None,
+        )
+        window._loop_in, window._loop_out = F(0), F(1)
+        window.actions["loop"].setChecked(True)
+        window.actions["tap"].setChecked(True)
+        window._update_actions()
+        for name in ("play", "stop", "record_stem", "bar_back", "bar_forward", "loop_in", "loop_out", "loop"):
+            self.assertFalse(window.actions[name].isEnabled(), name)
+        window._play()
+        self.assertIsNone(window._loop_clock)
+        self.assertEqual(len(played[0]), 16000)
+        window.actions["tap"].setChecked(False)
+        window._update_actions()
+
+    def test_transport_tracks_seek_continues_on_selected_source_and_reports_loop_errors(self):
+        window, played = self.window, []
+        other_path = self.root / "other.wav"
+        sf.write(other_path, np.full(16000, .5), 8000)
+        other = add_stem(window.project, other_path, "bass")
+        window._sync_tracks()
+        window.preview = SimpleNamespace(
+            play_audio=lambda stereo, rate: played.append(stereo),
+            stop=lambda: None, close_port=lambda: None,
+        )
+        with patch("audio_to_midi.ui.time.monotonic", return_value=100):
+            window._play(.2)
+            window._track_seek(other.id, .4)
+        self.assertEqual(window.active.id, other.id)
+        self.assertEqual(window._clock[1:], (.4, 2., 1.))
+        self.assertEqual(len(played[-1]), 12800)
+        self.assertGreater(np.abs(played[-1]).max(), 0)
+        window.preview.error = "MIDI loop failed"
+        with self.assertRaisesRegex(RuntimeError, "MIDI loop failed"):
+            window._tick()
+        self.assertIsNone(window._clock)
+        self.assertFalse(window.clock.isActive())
 
     def test_bar_axis_click_space_stop_and_home_share_a_persistent_cursor(self):
         from PySide6.QtCore import QPoint

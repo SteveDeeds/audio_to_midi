@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHeaderView,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from audio_to_midi.adapters import normalize_key
+from audio_to_midi.adapters import MODELS, normalize_key
 from audio_to_midi.notation import bar_and_beat, beat_length, format_number, pitch_name
 from audio_to_midi.timebase import beat_bpm, quarter_bpm
 from audio_to_midi.preview import tapping_calibration, tapping_offset
 from audio_to_midi.drum_lanes import DrumLane, drum_name, lanes_for, validate_lanes
+from audio_to_midi.domain import Track
 
 
 class DrumLanesDialog(QDialog):
@@ -112,6 +115,102 @@ def _buttons(dialog: QDialog, ok: str = "OK") -> QDialogButtonBox:
     box.accepted.connect(dialog.accept)
     box.rejected.connect(dialog.reject)
     return box
+
+
+class StemImportDialog(QDialog):
+    def __init__(self, parent, entries: list[tuple[Path, str | None]], *, replacing: Track | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Import stems")
+        self.resize(760, 380)
+        self.entries = entries
+        self.replacing = replacing
+        self.roles: list[QComboBox] = []
+        self.names: list[QLineEdit] = []
+        self.offsets: list[QDoubleSpinBox] = []
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "Choose a part and start offset for each file. Positive offsets move audio later; "
+            "negative offsets move it earlier. Files may be resampled, padded, or trimmed to "
+            "the project length; originals are unchanged. Matching lengths do not prove alignment.")
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        self.table = QTableWidget(len(entries), 4)
+        self.table.setHorizontalHeaderLabels(["File", "Part type", "Offset (seconds)", "Track name"])
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        for row, (path, guessed) in enumerate(entries):
+            name = QTableWidgetItem(path.name)
+            name.setToolTip(str(path))
+            name.setFlags(name.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, 0, name)
+            role = QComboBox()
+            role.setAccessibleName(f"Part type for {path.name}")
+            role.addItem("Select part...", None)
+            for value in MODELS:
+                role.addItem(value.title(), value)
+            role.setCurrentIndex(role.findData(guessed) if guessed else 0)
+            self.roles.append(role)
+            self.table.setCellWidget(row, 1, role)
+            name_edit = QLineEdit(replacing.label if replacing else path.stem)
+            self.names.append(name_edit)
+            self.table.setCellWidget(row, 3, name_edit)
+            name_edit.textChanged.connect(self._update)
+            if replacing:
+                role.setCurrentIndex(role.findData(replacing.role))
+                role.setEnabled(False)
+                name_edit.setEnabled(False)
+            offset = QDoubleSpinBox()
+            offset.setAccessibleName(f"Offset for {path.name}")
+            offset.setRange(-3600, 3600)
+            offset.setDecimals(3)
+            offset.setSingleStep(.01)
+            offset.setSuffix(" s")
+            self.offsets.append(offset)
+            self.table.setCellWidget(row, 2, offset)
+            role.currentIndexChanged.connect(self._update)
+        layout.addWidget(self.table)
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        self.buttons = _buttons(self)
+        layout.addWidget(self.buttons)
+        self._update()
+
+    def values(self) -> list[tuple[Path, str, float]]:
+        selected = [role.currentData() for role in self.roles]
+        if any(role not in MODELS for role in selected):
+            raise ValueError("Choose a part type for every file.")
+        if any(not name.text().strip() for name in self.names):
+            raise ValueError("Choose a name for every track.")
+        return [(entry[0], role, offset.value())
+                for entry, role, offset in zip(self.entries, selected, self.offsets)]
+
+    def _update(self):
+        selected = [role.currentData() for role in self.roles]
+        messages = []
+        if any(role not in MODELS for role in selected):
+            messages.append("Choose a part type for every file.")
+        if any(not name.text().strip() for name in self.names):
+            messages.append("Choose a name for every track.")
+        if self.replacing:
+            messages.append(
+                f"Replacing {self.replacing.label}: authored note edits remain, but detected notes are cleared.")
+        else:
+            messages.append("Each file creates a new track. Repeated part types are allowed.")
+        self.notice.setText("\n".join(messages))
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
+            bool(selected) and all(role in MODELS for role in selected)
+            and all(name.text().strip() for name in self.names))
+
+    def accept(self):
+        try:
+            self.values()
+        except ValueError as exc:
+            self.notice.setText(str(exc))
+            return
+        super().accept()
 
 
 class TimingDialog(QDialog):

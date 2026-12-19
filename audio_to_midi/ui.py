@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
+from uuid import uuid4
 import json
 import threading
 import time
@@ -21,8 +22,8 @@ import soundfile as sf
 from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
-    QPushButton, QSizePolicy, QSlider, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QColorDialog, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
+    QPushButton, QSizePolicy, QSlider, QSplitter, QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from audio_to_midi import beats as beat_logic
@@ -35,7 +36,10 @@ from audio_to_midi.application import (
     mix_cqt, publish, record_drum, record_onset, replace_stem, stems_for_chords, token, track_end,
 )
 from audio_to_midi.chord_view import ChordView
-from audio_to_midi.dialogs import DrumLanesDialog, NoteInfoDialog, PlaybackSettingsDialog, TappingCalibrationDialog, TimingDialog
+from audio_to_midi.dialogs import (
+    DrumLanesDialog, NoteInfoDialog, PlaybackSettingsDialog, StemImportDialog,
+    TappingCalibrationDialog, TimingDialog,
+)
 from audio_to_midi.drum_lanes import DrumLane, drum_name, lanes_for, remap_generated, set_lanes
 from audio_to_midi.domain import Note, Project, Track
 from audio_to_midi.instruments import InstrumentExport, eligibility as instrument_eligibility, extract_instrument
@@ -50,12 +54,13 @@ from audio_to_midi.preview import (
     midi_volume, mix, render_notes, scrub_audio, stretch_audio,
 )
 from audio_to_midi.spectrogram import (
-    DISPLAY_BINS_PER_SEMITONE, HOP_LENGTH, SAMPLE_RATE, cqt_image, song_overview_levels,
+    DISPLAY_BINS_PER_SEMITONE, HOP_LENGTH, SAMPLE_RATE, cqt_image, song_overviews,
 )
 from audio_to_midi.storage import import_media, load_project, save_project
 from audio_to_midi.staff import StaffView
 from audio_to_midi.timebase import Grid, beat_bpm
 from audio_to_midi.timeline import PITCH_RANGES, Timeline
+from audio_to_midi.tracks_view import TracksView
 from audio_to_midi.timing import BeatSession
 from audio_to_midi.vocal_settings import VOCAL_MODELS
 from audio_to_midi.vocal_words import note_key, note_words
@@ -137,6 +142,7 @@ class ProjectWindow(QMainWindow):
     reference_ready = Signal(object, float)
     reference_failed = Signal(object, str)
     overview_ready = Signal(object, object, float)
+    track_overview_ready = Signal(object, object, float)
 
     def __init__(self):
         super().__init__()
@@ -165,6 +171,10 @@ class ProjectWindow(QMainWindow):
         self.latency_ms = int(self.settings.value("preview/midi_latency_ms", 0))
         self.playback_speed = 1.0
         self.play_cursor = 0.0
+        self._run_start: float | None = None
+        self._loop_in: Fraction | None = None
+        self._loop_out: Fraction | None = None
+        self._loop_clock: tuple[float, float] | None = None
         self._scrub_direction: int | None = None
         try:
             self.balance = max(-100, min(100, int(self.settings.value("preview/balance", 0))))
@@ -181,10 +191,14 @@ class ProjectWindow(QMainWindow):
         self._cqt_cache: dict[tuple, tuple] = {}
         self._references: dict[tuple, float] = {}  # (path, mtime, bins per semitone) -> CQT peak
         self._overviews: dict[tuple, tuple[np.ndarray, float]] = {}
+        self._track_overviews: dict[tuple, tuple[np.ndarray, float]] = {}
         self._reference_jobs: set[tuple] = set()
+        self._reference_queue: list[tuple] = []
+        self._reference_failures: set[tuple] = set()
         self.reference_ready.connect(self._reference_ready)
         self.reference_failed.connect(self._reference_failed)
         self.overview_ready.connect(self._overview_ready)
+        self.track_overview_ready.connect(self._track_overview_ready)
         self._mix_data: dict[tuple, tuple] = {}
         self._key_dialog = None
         self._key_chroma: dict[tuple, dict] = {}
@@ -213,6 +227,10 @@ class ProjectWindow(QMainWindow):
     def active(self) -> Track | None:
         data = self.tracks.currentData()
         return self.project.track(data) if data and data not in (MIX, CHORDS) else None
+
+    @property
+    def tracks_mode(self) -> bool:
+        return self.workspace_tabs.currentIndex() == 0 and self.view != CHORDS
 
     @property
     def timing(self) -> dict:
@@ -245,11 +263,14 @@ class ProjectWindow(QMainWindow):
         self._act(file, "save", "&Save", self._save, "Ctrl+S")
         file.addSeparator()
         self._act(file, "import_mix", "Import &mix...", self._import_mix)
-        self._act(file, "import_stems", "Import &stems...", self._import_stems)
+        self._act(file, "import_stems", "Import audio &tracks...", self._import_stems)
+        self._act(file, "record_stem", "Record new track over mix...", self._record_stem, "R")
+        self._act(file, "compare_stem", "Audition stem with mix", self._compare_stem)
         self._act(file, "import_midi", "Import MIDI into track...", self._import_midi)
         self._act(file, "import_chords", "Import chord MIDI...", self._import_chords)
         file.addSeparator()
         self._act(file, "export", "&Export MIDI...", self._export, "Ctrl+E")
+        self._act(file, "export_individual", "Export individual MIDI files...", self._export_individual)
         self._act(file, "export_xml", "Export score (MusicXML)...", self._export_score)
         self._act(file, "extract_instrument", "Extract instrument from stem (experimental)...", self._extract_instrument)
         file.addSeparator()
@@ -260,6 +281,7 @@ class ProjectWindow(QMainWindow):
         edit = bar.addMenu("&Edit")
         self._act(edit, "undo", "&Undo", self._undo, "Ctrl+Z")
         self._act(edit, "redo", "&Redo", self._redo, "Ctrl+Y")
+        self._act(edit, "accept_visible", "Accept all on screen", self._confirm_visible_notes)
         edit.addSeparator()
         self._act(edit, "detect", "&Detect tempo, meter, and key", self._detect)
         self._act(edit, "tap", "&Tap downbeats (Space)", self._toggle_tap, checkable=True)
@@ -273,7 +295,22 @@ class ProjectWindow(QMainWindow):
         self._act(edit, "clear_track", "Clear track", self._clear_track)
         self._act(edit, "clear_all", "Clear all", self._clear_all)
 
+        track_menu = bar.addMenu("T&rack")
+        self._act(track_menu, "rename_track", "Rename selected track...", self._rename_track)
+        self._act(track_menu, "color_track", "Track color...", self._color_track)
+        self._act(track_menu, "track_up", "Move track up", lambda: self._move_track(-1))
+        self._act(track_menu, "track_down", "Move track down", lambda: self._move_track(1))
+        track_menu.addSeparator()
+        self._act(track_menu, "replace_audio", "Replace selected track's audio...", self._replace_track_audio)
+        self._act(track_menu, "record_replace", "Record into selected track...", lambda: self._record_stem(replace_audio=True))
+        track_menu.addSeparator()
+        self._act(track_menu, "remove_track", "Remove selected track...", self._remove_track)
+
         view = bar.addMenu("&View")
+        self._act(view, "tracks_view", "Tracks overview", lambda: self.workspace_tabs.setCurrentIndex(0))
+        self._act(view, "editor_view", "Selected-track editor", lambda: self.workspace_tabs.setCurrentIndex(1))
+        self._act(view, "retry_cqt", "Retry failed CQT previews", self._retry_cqt)
+        view.addSeparator()
         self._act(view, "previous", "&Previous bars", lambda: self._navigate(-1), "Left").setShortcuts(
             [QKeySequence("Left"), QKeySequence("PgUp")])
         self._act(view, "next", "&Next bars", lambda: self._navigate(1), "Right").setShortcuts(
@@ -284,10 +321,19 @@ class ProjectWindow(QMainWindow):
         self._act(view, "zoom_out", "Zoom &out", lambda: self._zoom(1), "Ctrl+-")
         view.addSeparator()
         self._act(view, "rewind", "&Rewind to start", self._rewind, "Home")
-        self._act(view, "play", "&Play / stop (Space)", self._play_toggle)
+        self._act(view, "play", "&Play / pause (Space)", self._play_toggle)
+        self._act(view, "stop", "Stop and return to playback start", self._transport_stop, "Shift+Space")
+        self._act(view, "song_start", "Return to song start", self._song_start, "Ctrl+Home")
+        self._act(view, "bar_back", "Rewind one bar", lambda: self._step_bar(-1), "Alt+Left")
+        self._act(view, "bar_forward", "Forward one bar", lambda: self._step_bar(1), "Alt+Right")
+        view.addSeparator()
+        self._act(view, "loop_in", "Set loop In at cursor", lambda: self._set_loop_point(False), "I")
+        self._act(view, "loop_out", "Set loop Out at cursor", lambda: self._set_loop_point(True), "O")
+        self._act(view, "loop", "Repeat loop", self._toggle_loop, "L", checkable=True)
+        self._act(view, "clear_loop", "Clear loop", self._clear_loop)
         self._act(view, "scrub_left", "Scrub left one CQT bin", lambda: self._scrub(-1), "[").setAutoRepeat(False)
         self._act(view, "scrub_right", "Scrub right one CQT bin", lambda: self._scrub(1), "]").setAutoRepeat(False)
-        self._act(view, "metronome", "&Metronome click", lambda checked: None, checkable=True)
+        self._act(view, "metronome", "&Metronome click", lambda checked: self._replay_balanced(), checkable=True)
         view.addSeparator()
         themes = view.addMenu("CQT / notation theme")
         self.theme_group = QActionGroup(self)
@@ -341,6 +387,12 @@ class ProjectWindow(QMainWindow):
         self.tracks.setMinimumWidth(150)
         self.tracks.currentIndexChanged.connect(self._track_changed)
         row.addWidget(self.tracks)
+        self.workspace_tabs = QTabBar()
+        self.workspace_tabs.addTab("Tracks")
+        self.workspace_tabs.addTab("Editor")
+        self.workspace_tabs.setCurrentIndex(1)
+        self.workspace_tabs.currentChanged.connect(lambda: self._guard(self._workspace_changed))
+        row.addWidget(self.workspace_tabs)
         row.addStretch(1)
         self.stages = QLabel()
         self.stages.setToolTip("Workflow: import the mix, count bars, then stems.")
@@ -371,6 +423,12 @@ class ProjectWindow(QMainWindow):
         self.confidence_label = QLabel()
         confidence_layout.addWidget(self.confidence_label)
         row.addWidget(self.confidence_panel)
+        button = QToolButton()
+        button.setDefaultAction(self.actions["accept_visible"])
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tool_buttons["accept_visible"] = button
+        row.addWidget(button)
         row.addSpacing(16)
         row.addWidget(QLabel("New note:"))
         self.note_length_choice = QComboBox()
@@ -459,10 +517,28 @@ class ProjectWindow(QMainWindow):
         rewind.setToolTip("Home: stop and move to the screen start; press again there to go to the song start.")
         self.tool_buttons["rewind"] = rewind
         row.addWidget(rewind)
-        for text, slot in (("Play", self._play), ("Stop", self._stop)):
-            button = QPushButton(text)
-            button.clicked.connect(lambda checked=False, f=slot: self._guard(f))
+        root.addLayout(row)
+
+        row = QHBoxLayout()
+        self._transport_labels = dict((
+            ("song_start", "|<"), ("bar_back", "<<"), ("bar_forward", ">>"),
+            ("play", "Play"), ("stop", "Stop"), ("record_stem", "Record..."),
+            ("loop_in", "In"), ("loop_out", "Out"), ("loop", "Loop"), ("metronome", "Click"),
+        ))
+        for name, text in self._transport_labels.items():
+            button = QToolButton()
+            button.setDefaultAction(self.actions[name])
+            button.setText(text)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.tool_buttons[name] = button
             row.addWidget(button)
+        self.transport_position = QLabel()
+        self.transport_position.setMinimumWidth(210)
+        row.addWidget(self.transport_position)
+        self.loop_position = QLabel("Loop: not set")
+        row.addWidget(self.loop_position)
+        row.addStretch(1)
         root.addLayout(row)
 
         self.timeline = Timeline()
@@ -500,6 +576,16 @@ class ProjectWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.addWidget(self.timeline)
         self.pages.addWidget(self.chord_view)
+        self.tracks_view = TracksView()
+        self.tracks_view.selected.connect(lambda identity: self._guard(lambda: self._select_track(identity)))
+        self.tracks_view.seek_requested.connect(
+            lambda identity, seconds: self._guard(lambda: self._track_seek(identity, seconds)))
+        self.tracks_view.editor_requested.connect(
+            lambda identity, seconds: self._guard(lambda: self._track_seek(identity, seconds, editor=True)))
+        self.tracks_view.scroll_requested.connect(lambda seconds: self._guard(lambda: self._track_scroll(seconds)))
+        self.tracks_view.zoom_requested.connect(lambda steps: self._guard(lambda: self._zoom(-steps)))
+        self.tracks_view.visible_requested.connect(lambda: self._guard(self._load_track_overviews))
+        self.pages.addWidget(self.tracks_view)
         self.staff_panel = QWidget()
         staff_layout = QVBoxLayout(self.staff_panel)
         staff_layout.setContentsMargins(0, 0, 0, 0)
@@ -567,7 +653,7 @@ class ProjectWindow(QMainWindow):
         self.debounce.timeout.connect(lambda: self._guard(lambda: self._analyze(False, auto=True)))
         self.clock = QTimer(self)
         self.clock.setInterval(30)
-        self.clock.timeout.connect(self._tick)
+        self.clock.timeout.connect(lambda: self._guard(self._tick))
         self.rebalance = QTimer(self)
         self.rebalance.setSingleShot(True)
         self.rebalance.setInterval(200)
@@ -612,6 +698,7 @@ class ProjectWindow(QMainWindow):
         theme = view_theme(name)
         self.timeline.set_theme(theme.name)
         self.staff.set_theme(theme.name)
+        self.tracks_view.set_theme(theme.name)
         self.actions[f"theme_{theme.name}"].setChecked(True)
         self.settings.setValue("view/theme", theme.name)
 
@@ -650,13 +737,18 @@ class ProjectWindow(QMainWindow):
         self.timeline.beats = self._lane_beats() if show_beats else []
         self.timeline.taps = list(self.taps) if show_beats else []
         self.timeline.update()
-        self.staff_panel.setVisible(track is not None)
+        self.staff_panel.setVisible(track is not None and not self.tracks_mode)
         self.staff.start, self.staff.end = self.timeline.start, self.timeline.end
         self.staff.selected = self.timeline.selected
         self._sync_score_grid()
         self.staff.set_project(self.project, track, self.score_quantization)
         self.chord_view.start, self.chord_view.end = self.timeline.start, self.timeline.end
         self.chord_view.update()
+        self.pages.setCurrentIndex(1 if view == CHORDS else 2 if self.tracks_mode else 0)
+        self.tracks_view.set_project(
+            self.project, MIX, self.tracks.currentData(),
+            grid.beat_to_seconds(self.timeline.start), grid.beat_to_seconds(self.timeline.end),
+        )
         first = bar_and_beat(grid, self.timeline.start)[0]
         last = bar_and_beat(grid, max(self.timeline.start, self.timeline.end - grid.subdivision))[0]
         self.window_label.setText(f"Bar {first}" if first == last else f"Bars {first}\u2013{last}")
@@ -674,6 +766,7 @@ class ProjectWindow(QMainWindow):
         self.stages.setText(self._stage_text())
         self._update_window_title()
         self._update_actions()
+        self._set_play_cursor(self.play_cursor)
 
     def _summary_text(self) -> str:
         grid = self.project.grid
@@ -709,13 +802,19 @@ class ProjectWindow(QMainWindow):
         has_mix, track, busy = bool(self.project.mix_path), self.active, bool(self.job or self._yourmt3_jobs)
         tapping = self.tapping
         self.speed_choice.setEnabled(not tapping)
+        has_audio = bool(has_mix or track)
         transcribable = track is not None
         instrument_reason = instrument_eligibility(track)
         rules = {
-            "import_stems": (has_mix, "Import a mix first."),
+            "import_stems": (not busy and not tapping, "Finish the current task or downbeat tapping first."),
+            "record_stem": (has_mix and not busy and not tapping,
+                            "Import a backing mix and finish the current task or downbeat tapping first."),
+            "compare_stem": (has_mix and track is not None and not tapping,
+                             "Choose a stem and finish downbeat tapping first."),
             "import_midi": (track is not None, "Choose a track first."),
             "import_chords": (has_mix, "Import a mix first."),
             "export": (bool(self.project.tracks or self.project.chords), "Nothing to export yet."),
+            "export_individual": (bool(self.project.tracks or self.project.chords), "Nothing to export yet."),
             "export_xml": (
                 bool(self.project.chords) or any(
                     (t.notes.generated or t.notes.authored) for t in self.project.tracks
@@ -734,6 +833,11 @@ class ProjectWindow(QMainWindow):
             "chords": (has_mix, "Import a mix first."),
             "clear_track": (track is not None, "Choose a track first."),
             "clear_all": (bool(self.project.tracks or self.project.chords), "Nothing to clear."),
+            "accept_visible": (
+                track is not None and not self.tracks_mode and not tapping
+                and any(note.source == "generated" for note in self._rows),
+                "Choose the track editor with AI notes in the current bar window, and finish tapping first.",
+            ),
             "analyze": (transcribable, "Choose a transcribable stem."),
             "drum_lanes": (bool(track and track.role == "drums"), "Choose a drums track first."),
             "analyze_all": (
@@ -758,11 +862,36 @@ class ProjectWindow(QMainWindow):
                             "Pitch scrolling is unavailable in chords and drum lanes."),
             "scrub_left": (bool(has_mix or track) and not tapping, "Choose audio and finish downbeat tapping first."),
             "scrub_right": (bool(has_mix or track) and not tapping, "Choose audio and finish downbeat tapping first."),
+            "play": (has_audio and not tapping, "Choose audio and finish downbeat tapping first."),
+            "stop": (has_audio and not tapping, "Finish downbeat tapping using Edit > Tap downbeats."),
+            "song_start": (has_audio and not tapping, "Choose audio and finish downbeat tapping first."),
+            "bar_back": (has_audio and not tapping, "Choose audio and finish downbeat tapping first."),
+            "bar_forward": (has_audio and not tapping, "Choose audio and finish downbeat tapping first."),
+            "loop_in": (has_audio and not tapping, "Choose audio and finish downbeat tapping first."),
+            "loop_out": (has_audio and not tapping, "Choose audio and finish downbeat tapping first."),
+            "loop": (has_audio and self._loop_in is not None and self._loop_out is not None and not tapping,
+                     "Set loop In and Out first, and finish downbeat tapping."),
+            "clear_loop": ((self._loop_in is not None or self._loop_out is not None) and not tapping,
+                           "No loop is set, or downbeat tapping is active."),
         }
+        managed = track is not None and not busy and not tapping
+        for name in ("rename_track", "color_track", "remove_track", "replace_audio", "record_replace"):
+            rules[name] = (managed and (name != "record_replace" or has_mix),
+                           "Choose a track and finish the current task; recording also needs a reference mix.")
+        index = self.project.tracks.index(track) if track else -1
+        rules["track_up"] = (managed and index > 0, "Select a track below the first track.")
+        rules["track_down"] = (managed and 0 <= index < len(self.project.tracks) - 1,
+                               "Select a track above the last track.")
         for name, (ok, why) in rules.items():
             action = self.actions[name]
             action.setEnabled(bool(ok))
             action.setToolTip("" if ok else why)
+        for name, text in self._transport_labels.items():
+            self.tool_buttons[name].setText("Pause" if name == "play" and self._clock is not None else text)
+        if self.actions["accept_visible"].isEnabled():
+            self.actions["accept_visible"].setToolTip(
+                "Confirm all AI notes in the current bar window of this track, at all pitches, "
+                "respecting the AI notes slider. Keeps full note lengths; one Undo restores them.")
         for key in ("D", "U"):
             self.shortcuts[key].setEnabled(
                 self.view in (MIX, "track")
@@ -793,9 +922,10 @@ class ProjectWindow(QMainWindow):
         self._building = True
         self.tracks.clear()
         if self.project.mix_path:
-            self.tracks.addItem("Mix", MIX)
+            label = "Mix (generated reference)" if self.project.stages.get("stem_reference", {}).get("generated") else "Mix"
+            self.tracks.addItem(label, MIX)
         for track in self.project.tracks:
-            self.tracks.addItem(track.role, track.id)
+            self.tracks.addItem(f"{track.label} ({track.role})", track.id)
         if self.project.mix_path:
             self.tracks.addItem("Chords", CHORDS)
         index = self.tracks.findData(previous) if previous else -1
@@ -814,10 +944,13 @@ class ProjectWindow(QMainWindow):
         track = self.active
         view = self.view
         self._building = False
+        if view == CHORDS:
+            self.workspace_tabs.blockSignals(True)
+            self.workspace_tabs.setCurrentIndex(1)
+            self.workspace_tabs.blockSignals(False)
         self.timeline.set_role(track.role if track else (MIX if view == MIX else None))
         self.timeline.selected = None
         self.timeline.selected_beat = None
-        self.pages.setCurrentIndex(1 if view == CHORDS else 0)
         self._load_envelope()
         if view == CHORDS:
             self._load_mix_data()
@@ -832,10 +965,120 @@ class ProjectWindow(QMainWindow):
             return self.project.mix_path
         return None
 
+    def _workspace_changed(self) -> None:
+        if self.workspace_tabs.currentIndex() == 0 and self.view == CHORDS:
+            self._select_track(MIX)
+            return
+        self._cancel(analysis_only=True)
+        self._load_envelope()
+        self._refresh()
+        self._queue_visible()
+
+    def _select_track(self, identity: str) -> None:
+        self.tracks.setCurrentIndex(self.tracks.findData(identity))
+
+    def _track_seek(self, identity: str, seconds: float, *, editor: bool = False) -> None:
+        if self.tapping:
+            raise ValueError("Finish downbeat tapping before repositioning the play cursor.")
+        self._select_track(identity)
+        self._seek_cursor(seconds)
+        if editor:
+            self.workspace_tabs.setCurrentIndex(1)
+
+    def _track_scroll(self, seconds: float) -> None:
+        self._set_window(self.project.grid.seconds_to_beat(seconds))
+        self._refresh()
+
+    def _rename_track(self) -> None:
+        track = self.active
+        if track is None:
+            raise ValueError("Select a track first.")
+        name, ok = QInputDialog.getText(self, "Rename track", "Track name", text=track.label)
+        if not ok:
+            return
+        if not name.strip():
+            raise ValueError("Track name must not be blank.")
+        track.name = name.strip()
+        self.project.revision += 1
+        self._sync_tracks()
+
+    def _color_track(self) -> None:
+        track = self.active
+        if track is None:
+            raise ValueError("Select a track first.")
+        color = QColorDialog.getColor(parent=self, title="Track color")
+        if color.isValid():
+            track.color = color.name()
+            self.project.revision += 1
+            self._refresh()
+
+    def _move_track(self, direction: int) -> None:
+        track = self.active
+        if track is None:
+            raise ValueError("Select a track first.")
+        index = self.project.tracks.index(track)
+        target = index + direction
+        if not 0 <= target < len(self.project.tracks):
+            raise ValueError("The track is already at the edge of the track list.")
+        self.project.tracks.insert(target, self.project.tracks.pop(index))
+        self.project.revision += 1
+        self._sync_tracks()
+
+    def _remove_track(self) -> None:
+        track = self.active
+        if track is None:
+            raise ValueError("Select a track first.")
+        if QMessageBox.question(
+            self, "Remove track", f"Remove {track.label} and its notes from the project? "
+            "Audio files are kept. This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._cancel(analysis_only=True)
+        self._cancel_yourmt3(track.id)
+        self._stop()
+        self.project.tracks.remove(track)
+        self.project.revision += 1
+        for history in (self._history, self._future, self._feedback_history, self._feedback_future):
+            history.pop(track.id, None)
+        self._sync_tracks()
+
+    def _load_track_overviews(self) -> None:
+        if not self.tracks_mode or not self.tracks_view.isVisible():
+            return
+        for _, _, _, path, _ in self.tracks_view.visible_rows():
+            if not path:
+                continue
+            if not Path(path).is_file():
+                ident = (path, 0, DISPLAY_BINS_PER_SEMITONE)
+                self.tracks_view.identities[path] = ident
+                if ident not in self._reference_failures:
+                    self._reference_failures.add(ident)
+                    self.status.setText(f"CQT preview media is missing: {path}")
+                continue
+            ident = (*self._cqt_identity(path), self.project.grid)
+            self.tracks_view.identities[path] = ident
+            overview = self._track_overviews.get(ident)
+            if overview is not None:
+                self.tracks_view.set_overview(path, ident, *overview, grid=self.project.grid)
+            elif ident not in self.tracks_view.images:
+                self._request_reference(ident)
+        self.tracks_view.errors = set(self._reference_failures)
+        self.tracks_view.viewport().update()
+
+    def _retry_cqt(self) -> None:
+        self._reference_failures.clear()
+        self.tracks_view.errors.clear()
+        self._load_envelope()
+        self._load_track_overviews()
+
     def _cqt_identity(self, path: str) -> tuple:
         return path, Path(path).stat().st_mtime_ns, DISPLAY_BINS_PER_SEMITONE
 
     def _load_envelope(self) -> None:
+        if self.tracks_mode:
+            self._load_track_overviews()
+            return
         self.timeline.envelope = np.zeros(0)
         self.timeline.audio_span = (0.0, 0.0)
         self.timeline.set_overview_cqt(None)
@@ -881,13 +1124,27 @@ class ProjectWindow(QMainWindow):
 
     def _request_reference(self, ident: tuple) -> None:
         """Load the whole-song overview and CQT peak once, off the UI thread."""
-        if ident in self._reference_jobs:
+        if len(ident) == 3:
+            ident = (*ident, self.project.grid)
+        if ident in self._reference_jobs or ident in self._reference_queue or ident in self._reference_failures:
             return
+        if ident[0] == self._audio_path():
+            self._reference_queue.insert(0, ident)
+        else:
+            self._reference_queue.append(ident)
+        self._start_reference()
+
+    def _start_reference(self) -> None:
+        if self._reference_jobs or not self._reference_queue:
+            return
+        ident = self._reference_queue.pop(0)
         self._reference_jobs.add(ident)
         def work():
             try:
-                value, levels, duration = song_overview_levels(ident[0], bins_per_semitone=ident[2])
-                self.overview_ready.emit(ident, levels, duration)
+                value, levels, track_levels, duration = song_overviews(
+                    ident[0], ident[3], bins_per_semitone=ident[2])
+                self.overview_ready.emit(ident[:3], levels, duration)
+                self.track_overview_ready.emit(ident, track_levels, duration)
             except Exception as error:
                 try:
                     self.reference_failed.emit(ident, f"{type(error).__name__}: {error}")
@@ -903,23 +1160,40 @@ class ProjectWindow(QMainWindow):
 
     def _reference_failed(self, ident: tuple, message: str) -> None:
         self._reference_jobs.discard(ident)
+        self._reference_failures.add(ident)
+        self.tracks_view.errors = set(self._reference_failures)
+        self.tracks_view.viewport().update()
         self.status.setText(f"CQT overview / spectrogram reference failed for {ident[0]}: {message}")
+        self._start_reference()
 
     def _overview_ready(self, ident: tuple, levels: np.ndarray, duration: float) -> None:
         self._overviews[ident] = levels, duration
+        while len(self._overviews) > TracksView.CACHE_SIZE:
+            self._overviews.pop(next(iter(self._overviews)))
         path = self._audio_path()
         if path and Path(path).exists() and self._cqt_identity(path) == ident:
             self.timeline.set_overview_levels(levels)
             self.timeline.overview_duration = duration
             self.timeline.update()
 
+    def _track_overview_ready(self, ident: tuple, levels: np.ndarray, duration: float) -> None:
+        self._track_overviews[ident] = levels, duration
+        while len(self._track_overviews) > TracksView.CACHE_SIZE:
+            self._track_overviews.pop(next(iter(self._track_overviews)))
+        if self.tracks_mode and self.tracks_view.isVisible() and ident[3] == self.project.grid and any(
+            row[3] == ident[0] for row in self.tracks_view.rows
+        ):
+            self.tracks_view.set_overview(ident[0], ident, levels, duration, grid=ident[3])
+
     def _reference_ready(self, ident: tuple, value: float) -> None:
         self._reference_jobs.discard(ident)
+        ident = ident[:3]
         self._references[ident] = value
         path = self._audio_path()
         if path and Path(path).exists() and self._cqt_identity(path) == ident:
             self._load_envelope()
             self.timeline.update()
+        self._start_reference()
 
     def _load_mix_data(self) -> None:
         """Chord-view spectrum (the audio chord detection uses) and mix amplitude, cached per source."""
@@ -1024,6 +1298,7 @@ class ProjectWindow(QMainWindow):
         self.timeline.start = max(Fraction(0), start)
         self.timeline.end = self.timeline.start + self.bars * self.project.grid.bar_beats
         if self.timeline.start != previous_start and self._clock is None:
+            self._run_start = None
             self._set_play_cursor(self.project.grid.beat_to_seconds(self.timeline.start))
 
     def _navigate(self, direction: int) -> None:
@@ -1052,6 +1327,7 @@ class ProjectWindow(QMainWindow):
         screen_start = max(0.0, self.project.grid.beat_to_seconds(self.timeline.start))
         at_screen_start = abs(self.play_cursor - screen_start) < 1e-6
         self._stop()
+        self._run_start = None
         if not at_screen_start:
             self._set_play_cursor(screen_start)
             return
@@ -1211,7 +1487,7 @@ class ProjectWindow(QMainWindow):
     # -- note analysis ----------------------------------------------------
     def _queue_visible(self) -> None:
         track = self.active
-        if not self.auto.isChecked() or track is None:
+        if not self.auto.isChecked() or track is None or self.tracks_mode:
             return
         end = min(self.timeline.end, track_end(self.project, track))
         needs_visible = self.timeline.start < end and not covered(
@@ -1720,6 +1996,24 @@ class ProjectWindow(QMainWindow):
         self._edited(track)
         self._select_note(confirmed)
 
+    def _confirm_visible_notes(self) -> None:
+        track = self._require_transcribable()
+        if self.tracks_mode or self.tapping:
+            raise ValueError("Open the track editor and finish downbeat tapping first.")
+        notes = [note for note in self._rows if note.source == "generated"]
+        if not notes:
+            self.status.setText("No AI notes to accept in the current bar window.")
+            return
+        with self._feedback_edit(track, "confirm", notes):
+            self._checkpoint()
+            for note in notes:
+                track.notes.author(note.start, note.end, note.pitch, note.velocity, note.lyric)
+                record_onset(track, note.start, True)
+                if track.role == "drums":
+                    record_drum(track, self.project, note.start, note.end, note.pitch, True)
+        self._edited(track)
+        self.status.setText(f"Accepted {len(notes)} AI note{'s' if len(notes) != 1 else ''} on screen.")
+
     def _select_at(self, start: Fraction, pitch: int) -> None:
         match = next((n for n in self._rows if n.start == start and n.pitch == pitch), None)
         if match is not None:
@@ -2002,6 +2296,17 @@ class ProjectWindow(QMainWindow):
         ) == QMessageBox.StandardButton.Yes
 
     def _reset_state(self) -> None:
+        self._run_start = None
+        self._loop_in = self._loop_out = None
+        self._loop_clock = None
+        self.actions["loop"].setChecked(False)
+        self._update_loop_label()
+        self._reference_queue.clear()
+        self._reference_failures.clear()
+        self._overviews.clear()
+        self._track_overviews.clear()
+        self._references.clear()
+        self.tracks_view.images.clear()
         self._history.clear()
         self._future.clear()
         self._feedback_history.clear()
@@ -2043,7 +2348,7 @@ class ProjectWindow(QMainWindow):
         self.folder = folder
         save_project(self.project, folder)
         self._reset_state()
-        self.status.setText(f"Created {folder}. Next: File > Import mix.")
+        self.status.setText(f"Created {folder}. Next: import a mix or stems.")
 
     def _open(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Open project folder")
@@ -2123,6 +2428,7 @@ class ProjectWindow(QMainWindow):
         if self.folder is not None:
             path = import_media(path, self.folder)
         self.project.stages.pop("preparation", None)
+        self.project.stages.pop("stem_reference", None)
         self.project.stages["timing"] = {"source": str(path), "beats": None}
         self.project.mix_path = str(path)
         self.project.revision += 1
@@ -2136,33 +2442,177 @@ class ProjectWindow(QMainWindow):
         self._detect()
 
     def _import_stems(self) -> None:
+        from audio_to_midi.pipeline import decoded_frames
+        from audio_to_midi.stem_import import aligned_audio, reference_frames, write_reference
+
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Import stems", filter="Audio (*.wav *.flac *.aif *.aiff)")
+        if not paths:
+            return
+        if not self.project.mix_path and self.project.tracks:
+            raise ValueError("Import a reference mix before adding stems to this existing project.")
+        entries = [(Path(name), guess_role(Path(name))) for name in paths]
+        dialog = StemImportDialog(self, entries)
+        if dialog.exec() != StemImportDialog.DialogCode.Accepted:
+            return
+        selections = [
+            (path, role, offset, name.text().strip())
+            for (path, role, offset), name in zip(dialog.values(), dialog.names)
+        ]
+        if self.folder is None:
+            self._save()
+        if self.folder is None:
+            return
+        reference = Path(self.project.mix_path) if self.project.mix_path else None
+        rate = sf.info(reference or selections[0][0]).samplerate
+        frames = (decoded_frames(reference) if reference else
+                  reference_frames([(path, offset) for path, _, offset, _ in selections], rate))
+        if self.project.grid.offset_seconds >= frames / rate:
+            raise ValueError("The project downbeat lies beyond the imported audio.")
+        directory = self.folder / "audio"
+        directory.mkdir(parents=True, exist_ok=True)
+        prepared = []
+        created = []
+        try:
+            for path, role, offset, name in selections:
+                data = aligned_audio(path, rate, frames, offset)
+                target = directory / f"{role}-{uuid4().hex}.wav"
+                created.append(target)
+                sf.write(target, data, rate, subtype="FLOAT")
+                prepared.append((target, role, name))
+            if reference is None:
+                reference = directory / f"stem-reference-{uuid4().hex}.wav"
+                created.append(reference)
+                write_reference([path for path, _, _ in prepared], reference, rate, frames)
+        except Exception:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
         if not self.project.mix_path:
-            raise ValueError("Import a mix before importing stems.")
-        paths, _ = QFileDialog.getOpenFileNames(self, "Import stems aligned to the mix", filter="Audio (*.wav *.flac)")
+            self._set_mix(reference)
+            self.project.stages["stem_reference"] = {"generated": True}
         last = None
-        for name in paths:
-            path = Path(name)
-            role = guess_role(path)
-            if role is None:
-                role, ok = QInputDialog.getItem(self, "Stem role", f"Role of {path.name}", list(MODELS), editable=False)
-                if not ok:
-                    continue
-            existing = next((t for t in self.project.tracks if t.role == role), None)
-            if existing is not None:
-                if QMessageBox.question(
-                    self, "Replace stem",
-                    f"Replace the {role} audio with {path.name}? Your note edits keep their bar/beat positions; "
-                    "detected notes are cleared and will be re-detected.",
-                ) != QMessageBox.StandardButton.Yes:
-                    continue
-                replace_stem(self.project, existing, path)
-                self._cancel_yourmt3(existing.id)
-                last = existing
-            else:
-                last = add_stem(self.project, path, role)
+        for path, role, name in prepared:
+            last = add_stem(self.project, path, role, name=name)
         if last is not None:
             self._sync_tracks()
             self.tracks.setCurrentIndex(self.tracks.findData(last.id))
+            self.status.setText("Imported stems. Use File > Audition stem with mix to check alignment.")
+
+    def _replace_track_audio(self) -> None:
+        from audio_to_midi.pipeline import decoded_frames
+        from audio_to_midi.stem_import import aligned_audio
+
+        track = self.active
+        if track is None:
+            raise ValueError("Select a track first.")
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Replace selected track audio", filter="Audio (*.wav *.flac *.aif *.aiff)")
+        if not filename:
+            return
+        dialog = StemImportDialog(self, [(Path(filename), track.role)], replacing=track)
+        if dialog.exec() != StemImportDialog.DialogCode.Accepted:
+            return
+        if self.folder is None:
+            self._save()
+        if self.folder is None:
+            return
+        path, _, offset = dialog.values()[0]
+        reference = Path(self.project.mix_path or track.audio_path)
+        rate = sf.info(reference).samplerate
+        data = aligned_audio(path, rate, decoded_frames(reference), offset)
+        directory = self.folder / "audio"
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"{track.role}-{uuid4().hex}.wav"
+        try:
+            sf.write(target, data, rate, subtype="FLOAT")
+            replace_stem(self.project, track, target)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+        self._cancel(analysis_only=True)
+        self._cancel_yourmt3(track.id)
+        self._stop()
+        self._sync_tracks()
+
+    def _record_stem(self, *, replace_audio: bool = False) -> None:
+        from audio_to_midi.recording import RecordStemDialog
+
+        if not self.project.mix_path:
+            raise ValueError("Import a backing mix first.")
+        if self.folder is None:
+            self._save()
+        if self.folder is None:
+            return
+        existing = self.active if replace_audio else None
+        if replace_audio and existing is None:
+            raise ValueError("Select a track first.")
+        choices = list(MODELS)
+        current = self.active.role if self.active else choices[0]
+        if existing:
+            role = existing.role
+        else:
+            role, ok = QInputDialog.getItem(
+                self, "Record track", "Instrument role", choices, choices.index(current), editable=False)
+            if not ok:
+                return
+        self._stop()
+        self._run_start = None
+        latency = float(self.settings.value("recording/latency_ms", 0))
+        dialog = RecordStemDialog(
+            self, self.project.mix_path, self.project.grid, self.play_cursor, latency,
+            self.actions["metronome"],
+        )
+        dialog.latency.valueChanged.connect(lambda value: self.settings.setValue("recording/latency_ms", value))
+        if dialog.exec() != RecordStemDialog.DialogCode.Accepted:
+            return
+        if existing and QMessageBox.question(
+            self, "Replace stem", f"Replace {existing.label}'s audio with this take? "
+            "Existing note edits remain; detected notes are cleared.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        directory = self.folder / "audio"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{role}-take-{uuid4().hex}.wav"
+        try:
+            sf.write(path, dialog.audio(), dialog.rate, subtype="FLOAT")
+            if existing:
+                replace_stem(self.project, existing, path)
+                self._cancel_yourmt3(existing.id)
+                track = existing
+            else:
+                track = add_stem(self.project, path, role, name=f"{role.title()} take")
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        self.settings.setValue("recording/latency_ms", dialog.latency.value())
+        self._sync_tracks()
+        self.tracks.setCurrentIndex(self.tracks.findData(track.id))
+        self.status.setText(f"Recorded {role} stem. Save the project to keep this take.")
+
+    def _compare_stem(self) -> None:
+        track = self.active
+        if track is None or not self.project.mix_path:
+            raise ValueError("Select a stem and import a mix first.")
+        self._stop()
+        with sf.SoundFile(self.project.mix_path) as reference, sf.SoundFile(track.audio_path) as stem:
+            if reference.samplerate != stem.samplerate:
+                raise ValueError("The stem and mix have different sample rates.")
+            rate = reference.samplerate
+            start = min(len(reference), round(self.play_cursor * rate))
+            reference.seek(start)
+            stem.seek(min(start, len(stem)))
+            backing = reference.read(dtype="float32", always_2d=True).mean(axis=1)
+            take = stem.read(dtype="float32", always_2d=True).mean(axis=1)
+        if not len(backing):
+            raise ValueError("Move the play cursor before the end of the mix.")
+        self._player().play_audio(mix(backing, take), rate)
+        self._run_start = start / rate
+        self._clock = (time.monotonic(), start / rate, (start + len(backing)) / rate, 1.0)
+        self.tool_buttons["play"].setText("Pause")
+        self.clock.start()
+        self.status.setText("Comparing: stem mostly left, mix mostly right. Space pauses. Reimport to adjust offset.")
 
     def _import_midi(self) -> None:
         if not self.active:
@@ -2196,15 +2646,16 @@ class ProjectWindow(QMainWindow):
 
     def _export_scope(self, title: str, kind: str) -> tuple[list[Track], bool, bool] | None:
         """Ask which tracks to export: (tracks, include chords, partial), or None if cancelled."""
-        choices = ["All tracks + chords"] + [t.role for t in self.project.tracks]
+        choices = ["All tracks + chords"] + [
+            f"{i + 1}. {t.label} ({t.role})" for i, t in enumerate(self.project.tracks)
+        ]
         if self.project.chords:
             choices.append("chords")
         scope, accepted = QInputDialog.getItem(self, title, "Track(s)", choices, editable=False)
         if not accepted:
             return None
-        selected = self.project.tracks if scope == choices[0] else [
-            t for t in self.project.tracks if t.role == scope
-        ]
+        selected = (self.project.tracks if scope == choices[0] else [] if scope == "chords"
+                    else [self.project.tracks[choices.index(scope) - 1]])
         partial = any(not complete(self.project, t) for t in selected)
         next_step = ("Choose No to cancel and analyze more visible windows."
                      if any(t.model in VOCAL_MODELS for t in selected)
@@ -2228,6 +2679,23 @@ class ProjectWindow(QMainWindow):
         if path:
             export_midi(self.project, Path(path), selected, include_chords=include_chords)
             self.status.setText(f"{'PARTIAL' if partial else 'Complete'} MIDI exported: {path}")
+
+    def _export_individual(self) -> None:
+        chosen = self._export_scope("Export individual MIDI files", "MIDI")
+        if chosen is None:
+            return
+        selected, include_chords, partial = chosen
+        parent = QFileDialog.getExistingDirectory(self, "Choose parent folder for individual MIDI files")
+        if not parent:
+            return
+        folder = Path(parent) / f"MIDI-tracks-{uuid4().hex[:8]}"
+        folder.mkdir()
+        for index, track in enumerate(selected, 1):
+            safe = "".join("_" if c in '<>:"/\\|?*' else c for c in track.label).strip(" .")[:80] or "Track"
+            export_midi(self.project, folder / f"{index:03d}-{safe}.mid", [track], include_chords=False)
+        if include_chords and self.project.chords:
+            export_midi(self.project, folder / "Chords.mid", [], include_chords=True)
+        self.status.setText(f"{'PARTIAL' if partial else 'Complete'} individual MIDI files exported: {folder}")
 
     def _extract_instrument(self) -> None:
         track = self.active
@@ -2784,7 +3252,8 @@ class ProjectWindow(QMainWindow):
         if QMessageBox.question(
             self, "Separate stems",
             "Split the mix into drums, bass, vocals, piano, guitar and other with Demucs? "
-            "A full song takes a few minutes on a CPU. Existing tracks keep their edits and get the new audio." + first,
+            "A full song takes a few minutes on a CPU. Only tracks linked to the previous separation "
+            "are updated; imported and recorded tracks are kept." + first,
         ) != QMessageBox.StandardButton.Yes:
             return
         if self.folder is None:
@@ -2801,14 +3270,19 @@ class ProjectWindow(QMainWindow):
         def accept(revision):
             if self.project.id != project_id or self.project.mix_path != mix_path:
                 raise ValueError("The project or mix changed during separation; the stems stay in the preparation folder.")
+            previous = self.project.stages.get("preparation", {}).get("tracks", {})
+            linked = {}
             for role in ("drums", "bass", "vocals", "piano", "guitar", "other"):
                 path = store.output(revision, role)
-                existing = next((t for t in self.project.tracks if t.role == role), None)
+                existing = next((t for t in self.project.tracks if t.id == previous.get(role) and t.role == role), None)
                 if existing is None:
-                    add_stem(self.project, path, role)
+                    existing = add_stem(self.project, path, role)
                 else:
                     replace_stem(self.project, existing, path)
-            self.project.stages["preparation"] = {"directory": str(store.root), "separation_revision": revision["id"]}
+                linked[role] = existing.id
+            self.project.stages["preparation"] = {
+                "directory": str(store.root), "separation_revision": revision["id"], "tracks": linked,
+            }
             self._sync_tracks()
             if self.folder is not None:
                 save_project(self.project, self.folder)
@@ -2932,17 +3406,94 @@ class ProjectWindow(QMainWindow):
             self._refresh()
             self._queue_visible()
         self.play_cursor = seconds
+        self.tracks_view.playhead = seconds
+        self.tracks_view.viewport().update()
         self.timeline.playhead = self.chord_view.playhead = self.staff.playhead = self.play_cursor
         self.timeline.update()
         self.chord_view.update()
         self.staff.update()
+        bar, beat_in_bar = bar_and_beat(self.project.grid, beat)
+        milliseconds = round(seconds * 1000)
+        minutes, remainder = divmod(milliseconds, 60000)
+        self.transport_position.setText(
+            f"{bar}:{float(beat_in_bar):05.2f}  |  {minutes:02d}:{remainder / 1000:06.3f}")
 
     def _seek_cursor(self, seconds: float) -> None:
         if self.tapping:
             raise ValueError("Finish downbeat tapping before repositioning the play cursor.")
         duration = sf.info(self._playback_path()).duration
+        playing = self._clock is not None
         self._stop()
-        self._set_play_cursor(min(duration, max(0.0, seconds)))
+        target = min(duration, max(0.0, seconds))
+        if playing and target < duration:
+            self._play(target)
+        else:
+            self._run_start = None
+            self._set_play_cursor(target)
+
+    def _transport_stop(self) -> None:
+        start = self._run_start
+        self._stop()
+        self._run_start = None
+        if start is not None:
+            self._set_play_cursor(start, follow=True)
+        self.status.setText("Stopped.")
+
+    def _song_start(self) -> None:
+        self._stop()
+        self._run_start = None
+        self._set_play_cursor(0.0, follow=True)
+
+    def _step_bar(self, direction: int) -> None:
+        now = self._now()
+        beat = self.project.grid.seconds_to_beat(self.play_cursor if now is None else now)
+        self._seek_cursor(self.project.grid.beat_to_seconds(beat + direction * self.project.grid.bar_beats))
+
+    def _set_loop_point(self, out: bool) -> None:
+        if self.tapping:
+            raise ValueError("Finish downbeat tapping before changing the loop.")
+        now = self._now()
+        seconds = self.play_cursor if now is None else now
+        beat = self.project.grid.seconds_to_beat(seconds)
+        first, last = (self._loop_in, beat) if out else (beat, self._loop_out)
+        if first is not None and last is not None and first >= last:
+            raise ValueError("Loop Out must be later than loop In. Clear the loop to start over.")
+        if first is not None and last is not None:
+            if self.project.grid.beat_to_seconds(last) - self.project.grid.beat_to_seconds(first) < .1:
+                raise ValueError("Choose a loop at least 0.1 seconds long.")
+        self._loop_in, self._loop_out = first, last
+        self._update_loop_label()
+        if self._clock is not None and self.actions["loop"].isChecked():
+            self._play(seconds)
+
+    def _update_loop_label(self) -> None:
+        def label(beat: Fraction | None) -> str:
+            if beat is None:
+                return "--"
+            bar, within = bar_and_beat(self.project.grid, beat)
+            return f"{bar}:{float(within):.2f}"
+        self.loop_position.setText(f"Loop: {label(self._loop_in)} - {label(self._loop_out)}")
+        self._update_actions()
+
+    def _toggle_loop(self, checked: bool) -> None:
+        if checked and (self.tapping or self._loop_in is None or self._loop_out is None):
+            self.actions["loop"].setChecked(False)
+            raise ValueError("Set loop In and Out, and finish downbeat tapping first.")
+        now = self._now()
+        if now is not None:
+            try:
+                self._play(now)
+            except Exception:
+                self.actions["loop"].setChecked(not checked)
+                raise
+
+    def _clear_loop(self) -> None:
+        now = self._now()
+        self.actions["loop"].setChecked(False)
+        self._loop_in = self._loop_out = None
+        self._update_loop_label()
+        if now is not None:
+            self._play(now)
 
     def _stop_scrub_repeat(self) -> None:
         self.scrub_repeat.stop()
@@ -3031,6 +3582,7 @@ class ProjectWindow(QMainWindow):
     def _play(self, start_seconds: float | None = None, audition=None) -> None:
         """Play from the cursor (or `start_seconds`); auditions leave the cursor in place."""
         view, track = self.view, self.active
+        run_start = self._run_start
         path = self._playback_path()
         grid = self.project.grid
         if audition is not None:
@@ -3038,10 +3590,29 @@ class ProjectWindow(QMainWindow):
         if start_seconds is None:
             start_seconds = grid.beat_to_seconds(self.timeline.start) if self.tapping else self.play_cursor
         a = max(0.0, start_seconds)
+        self._stop()
+        loop_bounds = None
+        if audition is None and not self.tapping and self.actions["loop"].isChecked():
+            if self._loop_in is None or self._loop_out is None:
+                raise ValueError("Set loop In and Out first.")
+            loop_bounds = (grid.beat_to_seconds(self._loop_in), grid.beat_to_seconds(self._loop_out))
+            first, last = loop_bounds
+            if first < 0 or last - first < .1:
+                raise ValueError("The loop must start inside the audio and last at least 0.1 seconds.")
+            if not first <= a < last:
+                a = first
+        cursor_start = a
+        if loop_bounds is not None:
+            a = loop_bounds[0]
         with sf.SoundFile(path) as audio:
             rate = audio.samplerate
+            if loop_bounds is not None and loop_bounds[1] > len(audio) / rate + 1 / rate:
+                raise ValueError("Loop Out is beyond the selected audio. Adjust Out or clear the loop.")
             audio.seek(min(len(audio), round(a * rate)))
-            if audition is None:
+            if loop_bounds is not None:
+                segment = audio.read(round(loop_bounds[1] * rate) - audio.tell(),
+                                     dtype="float32", always_2d=True).mean(axis=1)
+            elif audition is None:
                 segment = audio.read(dtype="float32", always_2d=True).mean(axis=1)
             else:
                 seconds = max(AUDITION_MIN_SECONDS, grid.beat_to_seconds(audition.end) - a)
@@ -3050,9 +3621,10 @@ class ProjectWindow(QMainWindow):
             raise ValueError("No audio in this window.")
         b = a + len(segment) / rate
         speed = 1.0 if self.tapping else self.playback_speed
-        self._stop()
         if audition is None:
-            self._set_play_cursor(a, follow=True)
+            self._set_play_cursor(cursor_start, follow=True)
+        else:
+            self._run_start = None
         segment = stretch_audio(segment, speed)
         clicks = audition is None and self.actions["metronome"].isChecked()
         extra = self._clicks(a, b, len(segment), rate, speed) if clicks else np.zeros_like(segment)
@@ -3081,13 +3653,20 @@ class ProjectWindow(QMainWindow):
             if rows:
                 extra = extra + render_notes(relative, 0.0, len(segment), rate, drums,
                                              legato=bool(track and track.model in VOCAL_MODELS))
-            player.play_audio(mix(segment, extra if rows or clicks else None, audio_gain, synth_gain), rate)
+        stereo = mix(segment, extra if rows or clicks or device else None, audio_gain, synth_gain)
+        if loop_bounds is not None:
+            player.play_loop(stereo, rate, start_frame=min(len(stereo) - 1, round((cursor_start - a) * rate / speed)),
+                             notes=relative, device=device, channel=9 if drums else 0,
+                             latency_seconds=self.latency_ms / 1000, volume=midi_volume(synth_gain))
+            self.status.setText("Playing loop. Space pauses; Shift+Space stops and returns.")
+        elif device is None:
+            player.play_audio(stereo, rate)
             self.status.setText(
                 "Playing" + (": audio mostly right, notes and clicks mostly left (sample-aligned)." if rows or clicks else ".")
-                + " Space stops."
+                + " Space pauses."
             )
         else:
-            player.play_with_midi(mix(segment, extra, audio_gain, synth_gain), rate, relative, device,
+            player.play_with_midi(stereo, rate, relative, device,
                                   9 if drums else 0, self.latency_ms / 1000, midi_volume(synth_gain))
             self.status.setText(
                 f"Playing with MIDI out '{device}' at {self.latency_ms} ms latency compensation "
@@ -3097,7 +3676,12 @@ class ProjectWindow(QMainWindow):
         if audition is not None:
             return  # one-shot: not "playing", so speed/balance changes do not restart it
         lead = max(0.0, self.latency_ms / 1000) if device is not None else 0.0
-        self._clock = (time.monotonic() + lead, a, b, speed)
+        self._run_start = cursor_start if run_start is None else run_start
+        if loop_bounds is not None:
+            b = a + len(stereo) * speed / rate
+        self._loop_clock = (a, b) if loop_bounds is not None else None
+        self._clock = (time.monotonic() + lead, cursor_start, b, speed)
+        self.tool_buttons["play"].setText("Pause")
         self.clock.start()
 
     def _now(self) -> float | None:
@@ -3105,12 +3689,19 @@ class ProjectWindow(QMainWindow):
             return None
         started, origin, until, speed = self._clock
         now = origin + max(0.0, time.monotonic() - started) * speed
+        if self._loop_clock is not None and now >= until:
+            first, last = self._loop_clock
+            return first + (now - until) % (last - first)
         return now if now <= until else None
 
     def _tick(self) -> None:
+        error = getattr(self.preview, "error", None)
+        if error:
+            self._stop()
+            raise RuntimeError(error)
         now = self._now()
         if now is None:
-            self._clear_playhead()
+            self._stop()
             return
         self._set_play_cursor(now, follow=True)
 
@@ -3119,12 +3710,15 @@ class ProjectWindow(QMainWindow):
             now = self._now()
             self._set_play_cursor(self._clock[2] if now is None else now)
         self._clock = None
+        self._loop_clock = None
         self.clock.stop()
         self.rebalance.stop()
+        self.tool_buttons["play"].setText("Play")
 
     def _play_toggle(self) -> None:
         if self._clock is not None:
             self._stop()
+            self.status.setText("Paused. Space resumes.")
         else:
             self._play()
 
@@ -3196,4 +3790,5 @@ class ProjectWindow(QMainWindow):
             return
         if self.preview:
             self.preview.close_port()
+        self._reference_queue.clear()
         event.accept()

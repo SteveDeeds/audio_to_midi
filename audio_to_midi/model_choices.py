@@ -10,6 +10,7 @@ MODELS = {
     "drums": ("adtof", "yourmt3"),
     "vocals": ("pyin", "crepe_full", "crepe_tiny", *VOCAL_MODELS),
     "other": ("basic_pitch", "yourmt3", "piano_hr"),
+    "mix": ("basic_pitch", "piano_hr"),
 }
 MODEL_LABELS = {
     "precision_pitch": "Automatic dictionary-supported transcription",

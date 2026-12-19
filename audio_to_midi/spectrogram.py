@@ -1,12 +1,15 @@
-"""Display-only constant-Q images for the piano-roll background."""
+"""Display-only constant-Q images and beat-aligned track previews."""
 
 import colorsys
+from fractions import Fraction
+import math
 import threading
 
 import librosa
 import numpy as np
 
 from audio_to_midi.view_theme import view_theme
+from audio_to_midi.timebase import Grid, finite_number
 
 LOW_PITCH = 21
 HIGH_PITCH = 108
@@ -85,15 +88,54 @@ def _levels(magnitude: np.ndarray, peak: float) -> np.ndarray:
     return ((decibels + FLOOR_DB) / FLOOR_DB).astype(np.float32)
 
 
-def song_overview_levels(path: str, *, bins_per_semitone: int = 1) -> tuple[float, np.ndarray, float]:
-    """Whole-song peak and intensity overview, retaining attacks in at most 800 columns."""
-    magnitude, duration = _song_magnitude(path, bins_per_semitone)
-    peak = float(magnitude.max())
+def _overview_magnitude(magnitude: np.ndarray) -> np.ndarray:
     columns = magnitude.shape[1]
     if columns > 800:
         edges = np.linspace(0, columns, 801, dtype=np.int64)
         magnitude = np.maximum.reduceat(magnitude, edges[:-1], axis=1)
+    return magnitude
+
+
+def eighth_note_edges(grid: Grid, duration: float) -> np.ndarray:
+    """Audio-time cell edges on the project's eighth notes, including partial end cells."""
+    finite_number(duration, "duration")
+    if duration < 0:
+        raise ValueError("duration must be nonnegative")
+    first = math.floor(grid.seconds_to_beat(0) * 2) + 1
+    last = math.ceil(grid.seconds_to_beat(duration) * 2)
+    interior = [grid.beat_to_seconds(Fraction(index, 2)) for index in range(first, last)]
+    return np.array([0.0, *(time for time in interior if 0 < time < duration), duration],
+                    dtype=np.float64)
+
+
+def _beat_magnitude(magnitude: np.ndarray, duration: float, grid: Grid) -> np.ndarray:
+    edges = eighth_note_edges(grid, duration)
+    indices = np.clip(np.ceil(edges * SAMPLE_RATE / HOP_LENGTH).astype(np.int64),
+                      0, magnitude.shape[1])
+    indices[-1] = magnitude.shape[1]
+    nonempty = np.diff(indices) > 0
+    pooled = np.zeros((magnitude.shape[0], len(edges) - 1), dtype=magnitude.dtype)
+    if nonempty.any():
+        pooled[:, nonempty] = np.maximum.reduceat(magnitude, indices[:-1][nonempty], axis=1)
+    return pooled
+
+
+def song_overview_levels(path: str, *, bins_per_semitone: int = 1) -> tuple[float, np.ndarray, float]:
+    """Whole-song peak and intensity overview, retaining attacks in at most 800 columns."""
+    magnitude, duration = _song_magnitude(path, bins_per_semitone)
+    peak = float(magnitude.max())
+    magnitude = _overview_magnitude(magnitude)
     return peak, _levels(magnitude, peak), duration
+
+
+def song_overviews(
+    path: str, grid: Grid, *, bins_per_semitone: int = 1,
+) -> tuple[float, np.ndarray, np.ndarray, float]:
+    """Editor overview and eighth-note track preview from a single full-resolution CQT."""
+    magnitude, duration = _song_magnitude(path, bins_per_semitone)
+    peak = float(magnitude.max())
+    return (peak, _levels(_overview_magnitude(magnitude), peak),
+            _levels(_beat_magnitude(magnitude, duration, grid), peak), duration)
 
 
 def song_overview(path: str, *, bins_per_semitone: int = 1) -> tuple[float, np.ndarray, float]:

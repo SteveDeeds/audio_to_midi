@@ -1,11 +1,14 @@
+from fractions import Fraction as F
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
 from audio_to_midi.spectrogram import (
-    HIGH_PITCH, LOW_PITCH, colorize, cqt_image, song_overview, song_overview_levels,
+    HIGH_PITCH, HOP_LENGTH, LOW_PITCH, SAMPLE_RATE, colorize, cqt_image,
+    eighth_note_edges, song_overview, song_overview_levels, song_overviews,
 )
+from audio_to_midi.timebase import Grid
 
 
 class SpectrogramTests(unittest.TestCase):
@@ -96,6 +99,55 @@ class SpectrogramTests(unittest.TestCase):
         self.assertEqual(levels.shape, (264, 800))
         self.assertEqual(float(levels[100, 0]), 1)
         self.assertEqual(float(levels[200, -1]), 1)
+
+    def test_track_overview_uses_eighth_notes_not_a_fixed_column_limit(self):
+        duration = 300
+        magnitude = np.ones((264, int(duration * SAMPLE_RATE / HOP_LENGTH) + 1), dtype=np.float32)
+        with patch("audio_to_midi.spectrogram._song_magnitude", return_value=(magnitude, duration)) as load:
+            peak, editor, track, actual_duration = song_overviews(
+                "song.wav", Grid(bpm=120), bins_per_semitone=3)
+        load.assert_called_once_with("song.wav", 3)
+        self.assertEqual((peak, actual_duration), (1, duration))
+        self.assertEqual(editor.shape, (264, 800))
+        self.assertEqual(track.shape, (264, 1200))
+        self.assertEqual(track.dtype, np.float32)
+
+    def test_eighth_cells_follow_offset_and_tempo_map_even_in_six_eight(self):
+        grid = Grid(numerator=6, denominator=8,
+                    anchors=((.125, F(0)), (1.125, F(4)), (3.125, F(8))))
+        edges = eighth_note_edges(grid, 1.7)
+        np.testing.assert_allclose(edges, [0, .125, .25, .375, .5, .625, .75, .875, 1,
+                                           1.125, 1.375, 1.625, 1.7])
+        np.testing.assert_allclose(eighth_note_edges(Grid(bpm=120, offset_seconds=-.1), .6),
+                                   [0, .15, .4, .6])
+        self.assertEqual(eighth_note_edges(Grid(bpm=120, numerator=6, denominator=8), 3).size - 1, 12)
+
+    def test_beat_pooling_keeps_attacks_in_the_correct_cells_and_last_frame(self):
+        duration = 2
+        magnitude = np.zeros((88, int(duration * SAMPLE_RATE / HOP_LENGTH) + 1), dtype=np.float32)
+        magnitude[10, 0] = 2
+        magnitude[20, 21] = 2  # 0.244 s, just before the first eighth boundary.
+        magnitude[30, 22] = 2  # 0.255 s, just after it.
+        magnitude[40, -1] = 2
+        with patch("audio_to_midi.spectrogram._song_magnitude", return_value=(magnitude, duration)):
+            _, editor, track, _ = song_overviews("song.wav", Grid(bpm=120))
+            _, original_editor, _ = song_overview_levels("song.wav")
+        np.testing.assert_array_equal(editor, original_editor)
+        self.assertEqual(track.shape, (88, 8))
+        self.assertEqual(np.argwhere(track).tolist(), [[10, 0], [20, 0], [30, 1], [40, 7]])
+        self.assertTrue(np.all(track[track > 0] == 1))
+
+    def test_tiny_or_empty_audio_and_subframe_cells_remain_well_defined(self):
+        for duration in (0, .001, .1):
+            with self.subTest(duration=duration):
+                magnitude = np.zeros((88, max(1, int(duration * SAMPLE_RATE / HOP_LENGTH))),
+                                     dtype=np.float32)
+                grid = Grid(bpm=6000)
+                with patch("audio_to_midi.spectrogram._song_magnitude", return_value=(magnitude, duration)):
+                    peak, _, track, _ = song_overviews("song.wav", grid)
+                self.assertEqual(peak, 0)
+                self.assertEqual(track.shape[1], len(eighth_note_edges(grid, duration)) - 1)
+                self.assertFalse(track.any())
 
     def test_light_palette_darkens_with_energy_and_dark_palette_remains_unchanged(self):
         levels = np.linspace(0, 1, 301)[None, :]

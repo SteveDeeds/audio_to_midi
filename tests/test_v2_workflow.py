@@ -42,8 +42,10 @@ class WorkflowTests(unittest.TestCase):
         self.track.settings["madmom_license_acknowledged"] = True
 
     def test_role_models_and_alignment(self):
-        with self.assertRaisesRegex(ValueError, "already exists"):
-            app.add_stem(self.project, self.wav, "bass")
+        second = app.add_stem(self.project, self.wav, "bass", name="Bass DI")
+        self.assertNotEqual(second.id, self.track.id)
+        second.notes.author(F(0), F(1), 40)
+        self.assertFalse(self.track.notes.resolved())
         other = app.add_stem(self.project, self.wav, "other")
         self.assertEqual(other.model, "basic_pitch")
         self.assertFalse(app.complete(self.project, other))
@@ -54,6 +56,46 @@ class WorkflowTests(unittest.TestCase):
         sf.write(self.root / "short.wav", np.zeros(8000), 8000)
         with self.assertRaisesRegex(ValueError, "duration differs"):
             app.add_stem(self.project, self.root / "short.wav", "vocals")
+
+    def test_many_named_tracks_round_trip_and_cli_selection(self):
+        from audio_to_midi.__main__ import _track_for_role
+
+        for i in range(20):
+            app.add_stem(self.project, self.wav, "bass", name=f"Bass {i}")
+        for i in range(2):
+            app.add_stem(self.project, self.wav, "other", name=f"Other {i}")
+        mix_track = app.add_stem(self.project, self.wav, "mix", name="Alternate mix")
+        mix_track.color = "#12ab34"
+        mix_track.notes.author(F(0), F(1), 60)
+        self.project.tracks.reverse()
+        save_project(self.project, self.root / "project")
+        loaded = load_project(self.root / "project")
+        self.assertEqual(loaded, self.project)
+        self.assertIs(_track_for_role(loaded, "Alternate mix"), loaded.tracks[0])
+        self.assertIs(_track_for_role(loaded, mix_track.id), loaded.tracks[0])
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            _track_for_role(loaded, "bass")
+        with self.assertRaisesRegex(ValueError, "15 independent"):
+            export_midi(loaded, self.root / "too-many.mid")
+        self.assertFalse((self.root / "too-many.mid").exists())
+        output = self.root / "selected.mid"
+        export_midi(loaded, output, [loaded.tracks[0]], include_chords=False)
+        self.assertEqual(mido.MidiFile(output).tracks[1][0].name, "Alternate mix")
+
+    def test_schema_five_track_migration_preserves_ids_and_edits(self):
+        self.track.notes.author(F(0), F(1), 60)
+        folder = self.root / "legacy"
+        save_project(self.project, folder)
+        manifest = folder / "project.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["schema_version"] = 5
+        for track in data["tracks"]:
+            track.pop("name")
+            track.pop("color")
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        loaded = load_project(folder)
+        self.assertEqual(loaded, self.project)
+        self.assertEqual(loaded.tracks[0].label, "Bass")
 
     def test_publication_preserves_manual_and_rejections(self):
         self.track.notes.author(F(0), F(1), 60)

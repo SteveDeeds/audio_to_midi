@@ -68,6 +68,16 @@ class _DrumChoice(QComboBox):
         super().__init__(parent)
         self.view().window().installEventFilter(self)
 
+    def showPopup(self) -> None:
+        text_width = max(
+            (self.fontMetrics().horizontalAdvance(self.itemText(index)) for index in range(self.count())),
+            default=0,
+        )
+        self.view().setMinimumWidth(
+            text_width + self.view().verticalScrollBar().sizeHint().width() + 16
+        )
+        super().showPopup()
+
     def eventFilter(self, watched, event) -> bool:
         if watched == self.view().window() and event.type() == QEvent.Type.Hide:
             self.hide()
@@ -245,8 +255,13 @@ class Timeline(QWidget):
         self._choice_lane = identity
         self.drum_choice.clear()
         for pitch in range(128):
-            if pitch not in used:
-                self.drum_choice.addItem(f"{pitch} - {drum_name(pitch)}", pitch)
+            self.drum_choice.addItem(f"{pitch} - {drum_name(pitch)}", pitch)
+            item = self.drum_choice.model().item(self.drum_choice.count() - 1)
+            font = self.drum_choice.font()
+            font.setBold(pitch == lane.pitch)
+            item.setFont(font)
+            if pitch in used:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
         self.drum_choice.setCurrentIndex(self.drum_choice.findData(lane.pitch))
         self.drum_choice.setGeometry(0, round(self._y(lane.pitch)), self.KEYS, self.DRUM_ROW_HEIGHT)
         self.drum_choice.setToolTip("Remaps existing and future hits. Undo/Redo supported.")

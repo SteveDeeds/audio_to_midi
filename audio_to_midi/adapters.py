@@ -96,7 +96,7 @@ class TrackBackend:
                 t.audio_path for t in project.tracks if t.role != "drums"
             ]
         )
-        self._other_path = next((t.audio_path for t in project.tracks if t.role == "other"), None)
+        self._other_paths = [t.audio_path for t in project.tracks if t.role == "other"]
 
     def _check_provider(self) -> None:
         if self.model not in MODELS[self.role]:
@@ -131,10 +131,11 @@ class TrackBackend:
                 tonic = librosa.note_to_midi(key.split()[0].rstrip("m") + "4") % 12
                 scale.add((tonic + 11) % 12)
             harmony_times, harmony = np.array([]), np.zeros((12, 0))
-            if self._other_path:
+            if self._other_paths:
                 from scipy import ndimage
+                from audio_to_midi.application import _load_sum
 
-                other, _ = librosa.load(self._other_path, sr=22050)
+                other = _load_sum(self._other_paths, lambda: False)
                 harmony = librosa.feature.chroma_cqt(y=other, sr=22050, hop_length=2048, norm=None)
                 harmony = ndimage.uniform_filter1d(harmony, size=max(1, int(.8 * 22050 / 2048)), axis=1)
                 level = harmony.sum(axis=0)
@@ -144,7 +145,7 @@ class TrackBackend:
             provider._context = scale, harmony_times, harmony
             provider._context_window = None
             self.provider = provider
-        elif self.role in ("bass", "piano", "guitar", "other"):
+        elif self.role in ("bass", "piano", "guitar", "other", "mix"):
             from audio_to_midi.evidence_providers import EvidencePolyTranscriber
             self.provider = EvidencePolyTranscriber(self.audio, self.sr, self._path, self._decoder_parameters)
         else:

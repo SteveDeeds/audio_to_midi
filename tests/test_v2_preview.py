@@ -182,6 +182,59 @@ class MixTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_loop_audio_repeats_a_rotated_buffer_without_rerendering(self):
+        from audio_to_midi.preview import Preview
+
+        player, sound = Preview(), Mock()
+        stereo = np.arange(16, dtype=np.int16).reshape(8, 2)
+        with patch.object(player, "stop"), patch.object(player, "_sound", return_value=sound) as make_sound:
+            player.play_loop(stereo, 8, start_frame=3)
+            actual, rate = make_sound.call_args.args
+            np.testing.assert_array_equal(actual, np.concatenate((stereo[3:], stereo[:3])))
+            self.assertEqual(rate, 8)
+            sound.play.assert_called_once_with(loops=-1)
+            sound.play.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "channel"):
+                player.play_loop(stereo, 8)
+
+    def test_loop_midi_schedule_keeps_latency_once_and_releases_before_retrigger(self):
+        from itertools import islice
+        from audio_to_midi.preview import loop_schedule, rotate_loop_notes
+
+        rows = rotate_loop_notes([(0.1, .9, 60, 90)], .5, 1)
+        np.testing.assert_allclose([row[:2] for row in rows], [(0, .4), (.6, 1)])
+        for latency in (.1, -.1, 1.5):
+            with self.subTest(latency=latency):
+                events = list(islice(loop_schedule(rows, latency, 1), 22))
+                times = [event[0] for event in events]
+                self.assertEqual(times, sorted(times))
+                audio = [event[0] for event in events if event[1] == "audio"]
+                self.assertEqual(audio, [max(0, latency)])
+                attacks = [t for t, kind, _, _ in events if kind == "on"]
+                self.assertAlmostEqual(attacks[2] - attacks[0], 1)
+                edge = max(0, -latency) + 1
+                kinds = [kind for t, kind, _, _ in events if abs(t - edge) < 1e-9]
+                self.assertLess(kinds.index("off"), kinds.index("on"))
+
+    def test_loop_midi_cancellation_releases_held_notes_and_stops_scheduling(self):
+        import threading
+        from audio_to_midi.preview import Preview
+
+        stopped, port, sound = threading.Event(), Mock(), Mock()
+        port.note_on.side_effect = lambda *args: stopped.set()
+        with patch("audio_to_midi.preview.time.perf_counter", return_value=100):
+            Preview._run(port, sound, [(0, .5, 60, 90)], 2, 0, stopped, 127, 1)
+        sound.play.assert_called_once_with(loops=-1)
+        port.note_on.assert_called_once_with(60, 90, 2)
+        port.note_off.assert_called_once_with(60, 0, 2)
+
+    def test_loop_without_midi_notes_still_schedules_audio_and_boundaries(self):
+        from itertools import islice
+        from audio_to_midi.preview import loop_schedule
+
+        self.assertEqual(list(islice(loop_schedule([], .1, 1), 3)),
+                         [(.1, "audio", 0, 0), (1., "boundary", 0, 0), (2., "boundary", 0, 0)])
+
     def test_positive_latency_sends_midi_early_relative_to_audio(self):
         events = midi_schedule([(0.0, 0.5, 60, 90), (1.0, 1.5, 62, 90)], 0.1)
         times = {(kind, pitch): when for when, kind, pitch, _ in events}

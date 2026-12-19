@@ -132,7 +132,7 @@ class MusicXMLTests(unittest.TestCase):
         root = ET.fromstring(score_xml(project))
         self.assertEqual(
             [p.findtext("part-name") for p in root.findall("part-list/score-part")],
-            ["Voice", "Electric Bass 1", "Electric Bass 2", "Drum Kit 1", "Drum Kit 2"],
+            ["Voice", "Electric Bass 1", "Drum Kit 1", "Electric Bass 2", "Drum Kit 2"],
         )
 
     def test_chord_only_lead_sheet_uses_average(self):
@@ -236,7 +236,7 @@ class MusicXMLTests(unittest.TestCase):
         root = ET.fromstring(score_xml(project))
         self.assertEqual(
             [p.findtext(".//lyric/text") for p in root.findall("part")],
-            ["First voice", "Second voice", None, None],
+            ["First voice", None, None, "Second voice"],
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lyrics.mxl"

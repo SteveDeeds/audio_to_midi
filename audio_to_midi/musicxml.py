@@ -69,10 +69,11 @@ INSTRUMENTS = {
     "guitar": Instrument("Guitar", "Gtr.", "pluck.guitar.electric", 28, (("G", 2, -1),), 1),
     "piano": Instrument("Piano", "Pno.", "keyboard.piano", 1, (("G", 2, 0), ("F", 4, 0))),
     "other": Instrument("Other", "Oth.", "keyboard.piano", 1, (("G", 2, 0),)),
+    "mix": Instrument("Mix", "Mix", "keyboard.piano", 1, (("G", 2, 0),)),
     "bass": Instrument("Electric Bass", "El. Bs.", "pluck.bass.electric", 34, (("F", 4, 0),), 1),
     "drums": Instrument("Drum Kit", "D. Kit", "drum.group.set", 1, (("percussion", None, 0),)),
 }
-ROLE_ORDER = ("vocals", "guitar", "piano", "other", "bass", "drums")
+ROLE_ORDER = ("vocals", "guitar", "piano", "other", "bass", "drums", "mix")
 MONOPHONIC = frozenset({"vocals", "bass"})
 PIANO_SPLIT = 60  # middle C and above on the treble staff
 LOW_VOICE = 60  # vocal lines with a lower median pitch use the octave treble clef
@@ -469,6 +470,8 @@ def _build_parts(sources, meter: _Meter) -> list[_Part]:
     names = _part_names([track.role for track, _ in sources])
     parts = []
     for index, ((track, notes), (name, abbreviation)) in enumerate(zip(sources, names)):
+        if track.name:
+            name = track.name
         role, instrument = track.role, INSTRUMENTS[track.role]
         raw = [_Note(n.start, n.end, n.pitch, i) for i, n in enumerate(notes)]
         part = _Part(f"P{index + 1}", role, name, abbreviation, instrument, instrument.clefs, [])
@@ -682,7 +685,6 @@ def score_document(
     """Build the export score and retain source links for every pitched/drum fragment."""
     grid, meter = project.grid, _meter(project.grid, quantization)
     chosen = [t for t in (project.tracks if tracks is None else tracks) if t.role in INSTRUMENTS]
-    chosen.sort(key=lambda t: ROLE_ORDER.index(t.role))
     sources = [(t, notes) for t in chosen if (notes := t.notes.resolved())]
     if not sources:
         raise ValueError("There are no transcribed notes to export.")

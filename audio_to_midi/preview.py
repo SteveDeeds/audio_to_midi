@@ -7,6 +7,8 @@ user-measured latency offset instead.
 """
 
 import math
+import heapq
+import itertools
 import threading
 import time
 
@@ -197,6 +199,34 @@ def midi_schedule(notes, latency_seconds: float) -> list[tuple[float, str, int, 
     return sorted(((max(0.0, t), kind, p, v) for t, kind, p, v in events), key=lambda e: (e[0], order[e[1]]))
 
 
+def loop_schedule(notes, latency_seconds: float, duration: float):
+    """Repeat MIDI on one continuous clock; start the looping audio only once."""
+    events = [event for event in midi_schedule(notes, 0) if event[1] != "audio"]
+    events.append((duration, "boundary", 0, 0))
+    lead = max(0.0, latency_seconds)
+
+    def cycles():
+        for cycle in itertools.count():
+            origin = lead - latency_seconds + cycle * duration
+            for when, kind, pitch, velocity in events:
+                yield origin + when, kind, pitch, velocity
+
+    order = {"off": 0, "audio": 1, "boundary": 2, "on": 3}
+    return heapq.merge([(lead, "audio", 0, 0)], cycles(), key=lambda event: (event[0], order[event[1]]))
+
+
+def rotate_loop_notes(notes, offset: float, duration: float):
+    """Split held notes at the rotated buffer boundary so every attack has a release."""
+    rows = []
+    for start, end, pitch, velocity in notes:
+        start, end = max(0.0, start), min(duration, end)
+        for first, last in ((max(start, offset), end), (start, min(end, offset))):
+            if last > first:
+                shift = -offset if first >= offset else duration - offset
+                rows.append((first + shift, last + shift, pitch, velocity))
+    return rows
+
+
 def scrub_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     """Center source audio and fade grain boundaries to avoid abrupt cuts."""
     stereo = mix(audio).astype(np.float32)
@@ -231,6 +261,7 @@ class Preview:
         self._port_name: str | None = None
         self._scrub_channel = None
         self._scrub_rate: int | None = None
+        self.error: str | None = None
 
     def _sound(self, stereo: np.ndarray, sample_rate: int):
         import pygame.mixer
@@ -247,6 +278,37 @@ class Preview:
     def play_audio(self, stereo: np.ndarray, sample_rate: int) -> None:
         self.stop()
         self._sound(stereo, sample_rate).play()
+
+    def play_loop(self, stereo: np.ndarray, sample_rate: int, *, start_frame: int = 0,
+                  notes=(), device: str | None = None, channel: int = 0,
+                  latency_seconds: float = 0, volume: int = 127) -> None:
+        self.stop()
+        if not len(stereo) or not 0 <= start_frame < len(stereo):
+            raise ValueError("The loop start must be inside a nonempty audio buffer.")
+        rotated = np.concatenate((stereo[start_frame:], stereo[:start_frame])) if start_frame else stereo
+        sound = self._sound(rotated, sample_rate)
+        if device is None:
+            if sound.play(loops=-1) is None:
+                raise RuntimeError("No audio playback channel is available for looping.")
+            return
+        port = self._open(device)
+        duration = len(stereo) / sample_rate
+        rows = rotate_loop_notes(notes, start_frame / sample_rate, duration)
+        stop_event = threading.Event()
+        self._stop_event = stop_event
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(port, sound, rows, channel, latency_seconds, stop_event, volume, duration),
+            daemon=True, name="midi-loop-preview",
+        )
+        self._thread.start()
+
+    def _run_loop(self, port, sound, notes, channel, latency, stop_event, volume, duration) -> None:
+        try:
+            self._run(port, sound, notes, channel, latency, stop_event, volume, duration)
+        except Exception as exc:
+            # Report thread failures to the transport on its next timer tick.
+            self.error = f"{type(exc).__name__}: {exc}"
 
     def play_scrub(self, stereo: np.ndarray, sample_rate: int) -> None:
         if self._scrub_channel is None or self._scrub_rate != sample_rate:
@@ -290,13 +352,15 @@ class Preview:
         raise ValueError(f"MIDI output {device!r} is not available.")
 
     @staticmethod
-    def _run(port, sound, notes, channel, latency_seconds, stop_event, volume=127) -> None:
+    def _run(port, sound, notes, channel, latency_seconds, stop_event, volume=127, loop_seconds=None) -> None:
         active: set[int] = set()
         try:
             port.write_short(0xB0 | channel, 10, MIDI_PAN_LEFT)
             port.write_short(0xB0 | channel, 7, max(0, min(127, int(volume))))
             begin = time.perf_counter()
-            for when, kind, pitch, velocity in midi_schedule(notes, latency_seconds):
+            events = (midi_schedule(notes, latency_seconds) if loop_seconds is None else
+                      loop_schedule(notes, latency_seconds, loop_seconds))
+            for when, kind, pitch, velocity in events:
                 while not stop_event.is_set():
                     remaining = begin + when - time.perf_counter()
                     if remaining <= 0:
@@ -305,11 +369,13 @@ class Preview:
                 if stop_event.is_set():
                     break
                 if kind == "audio":
-                    sound.play()
+                    playback = sound.play() if loop_seconds is None else sound.play(loops=-1)
+                    if playback is None:
+                        raise RuntimeError("No audio playback channel is available.")
                 elif kind == "on":
                     port.note_on(pitch, velocity, channel)
                     active.add(pitch)
-                else:
+                elif kind == "off":
                     port.note_off(pitch, 0, channel)
                     active.discard(pitch)
         finally:
@@ -324,6 +390,7 @@ class Preview:
             self._thread.join(timeout=1)
         self._thread = None
         self._stop_event = None
+        self.error = None
         import pygame.mixer
 
         if pygame.mixer.get_init():

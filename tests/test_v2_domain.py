@@ -454,6 +454,8 @@ class StorageTests(unittest.TestCase):
         data = self.manifest()
         data["schema_version"] = 3
         for track in data["tracks"]:
+            track.pop("name")
+            track.pop("color")
             track["notes"].pop("detection_level")
             for kind in ("generated", "authored"):
                 for value in track["notes"][kind]:
@@ -476,6 +478,8 @@ class StorageTests(unittest.TestCase):
         data = self.manifest()
         data["schema_version"] = 4
         for track in data["tracks"]:
+            track.pop("name")
+            track.pop("color")
             for kind in ("generated", "authored"):
                 for value in track["notes"][kind]:
                     value.pop("lyric")

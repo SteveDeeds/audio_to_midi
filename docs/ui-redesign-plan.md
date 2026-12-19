@@ -5,6 +5,71 @@ placeholder; evaluating lead-sheet recognizers is a separate track (see the
 end of this document). Assumptions made during implementation are listed
 under "Implementation notes".
 
+## Multitrack follow-up feature list
+
+This list tracks the newer multitrack work; the original redesign below is
+historical and does not describe every current behavior.
+
+- [x] Independently named tracks with repeated types, colors, ordering, and safe
+  explicit replacement.
+- [x] Tracks view with compact CQTs, shared navigation, and the existing detailed editor.
+- [x] Beat-relative Tracks-view CQT: one column per eighth note (half a quarter
+  note), aligned to the project tempo map. Keep detailed editor resolution unchanged.
+- [x] **DAW-like transport controls.** Shared transport for Tracks, Editor, and
+  Chords: play/pause, stop, record, one-bar rewind/forward, song start,
+  bars/beats and elapsed time, and loop In/Out with repeat playback.
+  Space pauses/resumes; Shift+Space stops and returns to where that playback
+  run began, including across pauses, seeks, and speed/balance changes.
+  Timeline seeking continues playback. Alt+Left/Right steps one bar using the
+  tempo map; Ctrl+Home stops at audio time zero. Home retains its screen-start,
+  then song-start behavior. I/O marks loop boundaries, L toggles repeat, and R
+  opens the existing new-track recording workflow. Loop markers are exact
+  musical positions, session-only, and require at least 0.1 seconds.
+  A prepared audio buffer repeats in the playback backend without reloading
+  or rendering on every pass; external MIDI repeats on a continuous clock.
+  Tapping retains Space for downbeats and bypasses looping and speed changes.
+- [ ] Synchronized multitrack auditioning with mute, solo, and simple levels.
+  Keep the original reference mix separate to avoid doubling its separated stems.
+
+Clip arrangement, effects/plugins, automation, and full DAW mixing remain out of scope.
+
+### Eighth-note CQT measurements
+
+Measured locally on 2026-12-12 using two existing stereo 44.1 kHz bass files,
+three time trials per variant in separate sequential processes, after a
+one-second CQT/resampling warm-up. Source files were read-only. Timings include
+audio decode/resampling, CQT, pooling, colorization, and the copied Qt image;
+they exclude first-use library/JIT startup and do not predict cold launches.
+Pitch resolution is unchanged: 264 rows (three bins per semitone).
+
+| Audio length / quarter BPM | Track columns, old -> new | Warm load seconds, old -> new | Track preview cache MiB, old -> new | Combined overview cache MiB, old -> new |
+|---|---|---|---|---|
+| 126.28 s / 109 | 800 -> 459 | 1.38 -> 1.30 | 1.41 -> 0.81 | 1.41 -> 1.62 |
+| 382.20 s / 75 | 800 -> 956 | 3.94 -> 4.04 | 1.41 -> 1.69 | 1.41 -> 2.50 |
+
+Track preview cache includes float32 intensities, the actual copied Qt RGB
+image allocation, and float64 cell-time edges. Combined cache also includes
+the editor's unchanged 800-column float32 overview. Previously both views
+shared one intensity array; they now retain separate time resolutions while
+sharing the expensive CQT computation. Cache figures exclude detailed editor
+windows, the editor's displayed images, other application state, and temporary
+processing buffers. The overview and image caches retain at most 32 entries
+each; this is not a bound on total application memory.
+
+Peak traced processing allocations were essentially unchanged at **162.4 MiB**
+and **491.4 MiB** respectively. Whole-process peak resident memory was about
+**403-404 MiB** and **725 MiB**, including loaded Python/native libraries.
+Memory tracing was measured in a separate pass from the three timing trials.
+The full audio/CQT buffers dominate these peaks; pooling happens afterward.
+The small timing differences do not establish a loading-speed improvement.
+
+At a constant tempo, the number of eighth-note cells is approximately
+`duration_seconds * quarter_BPM / 30`, rounded up, with possible partial cells
+from the bar-1 offset. Thus a five-minute, 120 BPM song needs 1,200 columns,
+not 800. Tempo-mapped songs follow the actual Grid boundaries instead.
+Faster initial loading, chunked transforms, and further memory optimization
+are deliberately deferred; this change sets musical display resolution.
+
 ## Goals
 
 1. A proper menu bar; the main window shows only what is used constantly.

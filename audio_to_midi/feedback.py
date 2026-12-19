@@ -243,7 +243,10 @@ class FeedbackJournal:
                     elif key in samples:
                         samples[key]["label"] = 0
             if action == "confirm":
-                pairs = [(before[0], n) for n in after]
+                pairs = [
+                    (old, new) for old in before for new in after
+                    if all(old["note"][field] == new["note"][field] for field in ("start", "end", "pitch"))
+                ]
             elif action == "edit" and "pitch" not in event["fields"]:
                 pairs = [(before[0], n) for n in after] if before else []
             else:

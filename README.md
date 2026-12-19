@@ -1,8 +1,9 @@
 # Audio to MIDI
 
-A machine-learning-assisted audio-to-MIDI project editor. Import a mix, count
-bars with pinned downbeats (the audio is never stretched), separate stems,
-correct notes and chords, then export MIDI or a MuseScore-ready MusicXML score.
+A machine-learning-assisted audio-to-MIDI project editor. Import a mix or
+stems, count bars with pinned downbeats (the audio is never stretched),
+separate or record stems, correct notes and chords, then export MIDI or a
+MuseScore-ready MusicXML score.
 
 The refactored project editor is now the default and only supported app.
 Both `python app.py` and `python -m audio_to_midi` open it.
@@ -21,7 +22,12 @@ There is no automatic octave transposition. The model/source selectors and
 low-level vocal tuning controls have been removed; the confidence slider remains.
 See the [transcription workflow](docs/getting-started.md#5-transcribe-and-correct-notes)
 for calibration, caching and compatibility with saved projects.
-Projects save in schema 5 (including edited note lyrics) and can still open
-schema 3 and 4 projects.
+Projects support any number of independently named tracks, including repeated
+instrument types and alternate mix tracks. The **Tracks** view shows compact
+CQT lanes on a shared timeline; **Editor** retains detailed note editing.
+Use the **Track** menu to rename, color, reorder, remove, or explicitly replace
+a track's audio. Imports and recordings create new tracks by default.
+Projects save in schema 6 (track names/colors and edited note lyrics) and can
+still open schema 3, 4 and 5 projects.
 The AI-notes slider filters saved predictions without rerunning inference;
 native backend threshold replay remains separate from this display filter.

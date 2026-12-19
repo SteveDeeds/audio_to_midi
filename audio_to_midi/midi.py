@@ -67,6 +67,13 @@ def export_midi(
     include_chords: bool = True,
 ) -> None:
     _validate_export_path(project, path)
+    selected = project.tracks if tracks is None else tracks
+    pitched = sum(t.role != "drums" for t in selected) + bool(include_chords and project.chords)
+    if pitched > 15:
+        raise ValueError(
+            "A single MIDI file supports 15 independent pitched channels plus drums. "
+            "Export fewer tracks, or use Export individual MIDI files."
+        )
     mid = mido.MidiFile(ticks_per_beat=PPQ)
     conductor = mido.MidiTrack()
     mid.tracks.append(conductor)
@@ -85,9 +92,9 @@ def export_midi(
         conductor.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(bpm), time=at - tick))
         tick = at
     channels = iter([i for i in range(16) if i != 9])
-    for track in project.tracks if tracks is None else tracks:
+    for track in selected:
         channel = 9 if track.role == "drums" else next(channels)
-        _append_track(mid, track.role, track.notes.resolved(), channel)
+        _append_track(mid, track.label, track.notes.resolved(), channel)
     if include_chords and project.chords:
         from audio_to_midi.chords import segments_to_notes
 

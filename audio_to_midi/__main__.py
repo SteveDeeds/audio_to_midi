@@ -22,9 +22,10 @@ def parser() -> argparse.ArgumentParser:
     create.add_argument("--mix", type=Path)
     stem = commands.add_parser("add-stem", help="Import a role-assigned stem aligned to the mix")
     stem.add_argument("folder", type=Path)
-    stem.add_argument("role", choices=["bass", "vocals", "piano", "guitar", "drums", "other"])
+    stem.add_argument("role", choices=["bass", "vocals", "piano", "guitar", "drums", "other", "mix"])
     stem.add_argument("audio", type=Path)
     stem.add_argument("--model")
+    stem.add_argument("--name", default="", help="Display name; repeated instrument types are allowed")
     midi = commands.add_parser("import-midi", help="Import starting MIDI into a stem or chords")
     midi.add_argument("folder", type=Path)
     midi.add_argument("role")
@@ -55,7 +56,7 @@ def parser() -> argparse.ArgumentParser:
         help="MusicXML only, in quarter-note units: 1/4 = sixteenths (default), "
              "1/3 = eighth triplets, 1/6 = sixteenth triplets",
     )
-    export.add_argument("--role", choices=["bass", "vocals", "piano", "guitar", "drums", "chords"], help="Export one stem or just the chord track; default is every track plus chords. "
+    export.add_argument("--role", help="Track ID, unique name/type, or chords; default is every track plus chords. "
                         "Output .mid is MIDI; .musicxml/.xml/.mxl is a MuseScore-ready score")
     separate = commands.add_parser(
         "separate", help="Demucs htdemucs_6s separation of the full mix (installs/downloads on first use)",
@@ -75,10 +76,14 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _track_for_role(project, role):
-    track = next((t for t in project.tracks if t.role == role), None)
-    if track is None:
-        raise ValueError(f"Project has no {role} stem.")
-    return track
+    by_id = [t for t in project.tracks if t.id == role]
+    matches = by_id or [t for t in project.tracks if t.name == role]
+    matches = matches or [t for t in project.tracks if t.role == role]
+    if not matches:
+        raise ValueError(f"Project has no {role} track.")
+    if len(matches) != 1:
+        raise ValueError(f"Ambiguous track {role!r}; use a track ID from the info command.")
+    return matches[0]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -142,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             revision = separate_mix(store, args.mix, force_new_revision=args.new_revision, progress=print)
             if args.project:
                 project.mix_path = project.mix_path or str(args.mix.resolve(strict=True))
-                for role in MODELS:
+                for role in ("drums", "bass", "vocals", "piano", "guitar", "other"):
                     add_stem(project, store.output(revision, role), role)
                 project.stages["preparation"] = {"directory": str(store.root), "separation_revision": revision["id"]}
                 save_project(project, args.project)
@@ -165,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         project = load_project(args.folder)
         if args.command == "add-stem":
-            track = add_stem(project, args.audio, args.role)
+            track = add_stem(project, args.audio, args.role, name=args.name)
             if args.model:
                 if args.model not in MODELS[args.role]:
                     raise ValueError(f"Invalid {args.role} model: {args.model}")
@@ -250,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "info":
             print(f"{project.name}: {project.grid.bpm} quarter BPM, {project.grid.numerator}/{project.grid.denominator}")
             for track in project.tracks:
-                print(f"  {track.role}: {track.model or 'harmony only'}, {len(track.notes.resolved())} notes, "
+                print(f"  {track.id}  {track.label} ({track.role}): {track.model or 'harmony only'}, {len(track.notes.resolved())} notes, "
                       f"{'complete' if complete(project, track) else 'partial/unprocessed'}")
         return 0
     except (ValueError, OSError, RuntimeError, KeyError, StopIteration) as exc:

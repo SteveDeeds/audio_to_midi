@@ -1,6 +1,6 @@
 """Versioned, atomic project manifests, without backend or GUI dependencies.
 
-Schema 5 adds editable note lyrics; schemas 3 and 4 are still readable.
+Schema 6 adds track names and colors; schemas 3, 4 and 5 are still readable.
 Every Fraction is stored as {numerator, denominator} and chords as
 lead-sheet segments. Relative media paths
 are relative to the manifest folder; loading returns absolute media paths.
@@ -19,7 +19,7 @@ from .domain import ChordSegment, Note, NoteStore, Project, Track
 from .timebase import Grid
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class ProjectStorageError(Exception):
@@ -171,7 +171,7 @@ def _manifest(project: Project, folder: Path) -> dict:
     tracks = []
     for track in project.tracks:
         tracks.append({
-            "id": track.id, "role": track.role,
+            "id": track.id, "role": track.role, "name": track.name, "color": track.color,
             "audio_path": _saved_path(track.audio_path, folder),
             "duration": track.duration, "sample_rate": track.sample_rate,
             "model": track.model, "notes": _store(track.notes),
@@ -290,7 +290,7 @@ def load_project(folder: Path) -> Project:
         raise InvalidProjectError(f"Cannot decode project manifest: {exc}") from exc
     if type(data) is not dict:
         raise InvalidProjectError("manifest must be an object")
-    if type(data.get("schema_version")) is not int or data["schema_version"] not in (3, 4, SCHEMA_VERSION):
+    if type(data.get("schema_version")) is not int or data["schema_version"] not in (3, 4, 5, SCHEMA_VERSION):
         raise SchemaVersionError(f"Unsupported project schema: {data.get('schema_version')!r}")
     try:
         data = _object(data, {
@@ -304,10 +304,13 @@ def load_project(folder: Path) -> Project:
                        "anchors": [(s, _read_fraction(q)) for s, q in _list(grid["anchors"], "anchors")]})
         tracks = []
         for value in _list(data["tracks"], "tracks"):
-            value = _object(value, {
+            keys = {
                 "id", "role", "audio_path", "duration", "sample_rate", "model",
                 "notes", "settings", "training", "revision",
-            }, "track")
+            }
+            if data["schema_version"] >= 6:
+                keys |= {"name", "color"}
+            value = _object(value, keys, "track")
             from audio_to_midi.model_choices import MODELS
             choices = MODELS.get(value["role"])
             if choices is None or value["model"] not in (*choices, ""):

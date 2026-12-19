@@ -1,6 +1,7 @@
 """Chord symbols, template recognizer, timing session and lead-sheet export."""
 
 from fractions import Fraction as F
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -378,6 +379,22 @@ class StemHarmonyTests(unittest.TestCase):
         project.tracks = [t for t in project.tracks if t.role == "bass"]
         self.assertFalse(stems_for_chords(project))
         self.assertEqual(harmony_sources(project).chords, (project.mix_path,))
+
+    def test_repeated_harmonic_bass_and_vocal_tracks_all_contribute(self):
+        from audio_to_midi.application import add_stem, harmony_audio, harmony_sources
+
+        project = self.project({"other": self.tone(64, 68, 71),
+                                "bass": self.tone(40), "vocals": self.tone(73)})
+        before = harmony_audio(project)
+        for track in list(project.tracks):
+            add_stem(project, Path(track.audio_path), track.role)
+        sources = harmony_sources(project)
+        self.assertEqual(len(sources.chords), 4)
+        self.assertEqual(len(sources.bass), 2)
+        self.assertEqual(len(sources.vocals), 2)
+        after = harmony_audio(project)
+        for actual, original in zip(after, before):
+            np.testing.assert_allclose(actual, 2 * original, atol=1e-6)
 
 
 class BtcTests(unittest.TestCase):

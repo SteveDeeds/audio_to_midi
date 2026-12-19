@@ -17,7 +17,7 @@ from .vocal_settings import VOCAL_MODELS, VocalParameters
 from .model_choices import MODELS, input_source
 
 
-SUPPORTED_ROLES = frozenset({"drums", "bass", "vocals", "piano", "guitar", "other"})
+SUPPORTED_ROLES = frozenset(MODELS)
 SUPPORTED_MODELS = frozenset({"", *(model for models in MODELS.values() for model in models)})
 
 
@@ -358,12 +358,26 @@ class Track:
     settings: dict = field(default_factory=dict)
     training: list[dict] = field(default_factory=list)
     revision: int = 0
+    name: str = ""
+    color: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.name or self.role.title()
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
         _text(self.id, "track id")
+        _text(self.name, "track name", empty=True)
+        if self.name and not self.name.strip():
+            raise ValueError("track name must not be blank")
+        if not isinstance(self.color, str) or (self.color and (
+            len(self.color) != 7 or self.color[0] != "#"
+            or any(c not in "0123456789abcdefABCDEF" for c in self.color[1:])
+        )):
+            raise ValueError("track color must be empty or #RRGGBB")
         _text(self.audio_path, "audio_path", empty=True)
         if not isinstance(self.role, str) or self.role not in SUPPORTED_ROLES:
             raise ValueError(f"unsupported role: {self.role!r}")

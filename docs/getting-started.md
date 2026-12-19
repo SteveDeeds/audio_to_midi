@@ -5,7 +5,7 @@ shown in the strip at the top right of the window:
 
 **Mix → Count bars → Stems → Notes → Chords → Export**
 
-1. Import the full mix.
+1. Import the full mix, or import stems and let the app make a reference mix.
 2. Find its bars and beats (detect, then fix with pins or tapped downbeats).
 3. Separate or import stems.
 4. Transcribe and correct notes per stem.
@@ -80,7 +80,8 @@ and template recognition now live in `audio_to_midi.chords`; the shared
 key-to-scale helper remains in `core.chord_analysis`.
 This does not delete or migrate any projects,
 audio, MIDI, profiles, logs, or model caches. The current project format is
-**schema 5**, including edited note lyrics; schema 3 and 4 projects still open.
+**schema 6**, including track names/colors and edited note lyrics; schema 3, 4
+and 5 projects still open with their track IDs and edits preserved.
 Schema 3 detections have unknown note confidence.
 Older schemas and unsupported model aliases are rejected. Preferences keep their current settings location. Compatible
 onset examples can still be imported from older profiles; legacy session state
@@ -109,8 +110,10 @@ Open it in a separate checkout and use that revision's own dependencies and
    is saved in a new folder named after the project; the copied mix and
    separated stems are stored there as well.
 2. **File > Import mix...** and choose the full song (WAV or FLAC works best).
-   Every project needs a mix; it is the timing reference for everything else.
-3. The app immediately runs **Edit > Detect tempo, meter, and key** on the mix.
+   Alternatively, choose **File > Import audio tracks...** in an empty project to make
+   a reference mix from the stems. The mix is the timing reference for everything else.
+3. The app immediately runs **Edit > Detect tempo, meter, and key** on the mix
+   or generated reference.
 
 The imported mix is copied into the project's `audio` folder, so the project
 keeps working if you move or delete the original; the whole project folder can
@@ -221,13 +224,128 @@ Either:
 - **Edit > Separate stems...** runs Demucs `htdemucs_6s` on the original mix in
   the background (a few minutes for a full song on a CPU). The first time, the
   app installs Demucs and downloads its model (about 80 MB) automatically.
-  Existing tracks of the same role keep their edits and get the new audio. Or:
-- **File > Import stems...** and choose stems that were separated from the
-  imported mix (same length and sample rate). The role is guessed from the
-  file name, and you can change it.
+  Re-running separation updates only tracks linked to the previous separation;
+  imported and recorded tracks are never replaced by matching their type.
+  Older projects without separation links get new separated tracks on their
+  first run in this version. Or:
+- **File > Import audio tracks...** accepts WAV, FLAC, AIFF, or AIF files, with or
+  without an existing mix. Review the files together in one table: confirm or
+  change each detected part type, set its offset if needed, then select **OK**.
+  Offsets start at zero; positive moves the audio later, negative earlier.
+  Give each track a name. Each file creates a new independent track, even if
+  several files have the same part type. The app resamples to the
+  reference rate and pads or trims to its length; it never stretches the
+  performance. Originals are untouched. When no mix exists, the app creates a
+  mono reference by averaging the prepared stems, using the first stem's sample
+  rate and the longest aligned duration. It is labeled **Mix (generated reference)**
+  in the track selector. The reference is a fixed snapshot: it
+  does not automatically change when a stem is replaced or recorded.
 
-The roles are `bass`, `vocals`, `piano`, `guitar`, `drums`, and `other`; one
-track per role. All roles support transcription. `other` also supplies harmony context.
+Equal lengths alone do not guarantee synchronization. Select a stem and use
+**File > Audition stem with mix** from the play cursor: the stem is mostly left
+and the mix mostly right. Pause with Space. If alignment needs correction,
+use **Track > Replace selected track's audio...** with a different offset.
+Explicit replacement keeps
+authored note edits at their existing bar/beat positions but clears detected
+notes; check the edits after changing alignment.
+
+The types are `mix`, `bass`, `vocals`, `piano`, `guitar`, `drums`, and `other`.
+There is no fixed track-count limit: three bass tracks or two other tracks are
+allowed. All types support transcription; mix-type tracks use generic pitched
+transcription. Every track owns its notes, model settings, and edits.
+All piano/guitar/other tracks contribute harmonic context, with all bass and
+vocal tracks included in their respective roles.
+
+### Tracks overview and track management
+
+Choose **Tracks** beside the track selector (or **View > Tracks overview**) to
+see compact CQT lanes for the timing reference and your audio tracks. The lanes
+share the editor's bars, zoom, horizontal position, and playhead. Use the
+existing Previous/Next and zoom controls, the horizontal scrollbar, or Ctrl+wheel;
+scroll vertically for additional tracks. Click a row to select it, click its CQT
+to seek, and double-click the CQT to open that location in **Editor**.
+Playback auditions the selected track, not a sum of all tracks.
+
+Previews are loaded in the background with one CQT job at a time and bounded
+image caches. Only visible lanes request previews. Errors appear in the status
+bar and affected lanes; **View > Retry failed CQT previews** retries them.
+Each Tracks-view CQT column covers an **eighth note** (half a quarter note),
+aligned to the project Grid rather than a fixed image width. Pinned tempo
+changes and bar-1 offsets are respected; partial cells cover the audio's
+beginning and end. Each cell retains the strongest energy per pitch bin, so
+brief attacks remain visible. Editing timing invalidates the track preview;
+changing zoom does not change its musical resolution.
+
+These small previews are for navigation; the Editor retains its detailed CQT
+and its existing whole-song overview. Both previews share one full-resolution
+CQT computation. Eighth-note pooling does not avoid that computation or reduce
+its peak memory use. Longer/faster songs can need more than the former 800
+columns. See the [feature plan and measurements](ui-redesign-plan.md#eighth-note-cqt-measurements)
+for the measured cache and loading-time tradeoffs. The shared transport below
+works in Tracks, Editor, and Chords; synchronized multitrack mixing remains planned.
+
+The **Track** menu renames, colors, reorders, or removes the selected track.
+Names and order are saved; MIDI and MusicXML exports use the track names and
+project order. Removing a track asks for confirmation, keeps its audio files,
+and cannot be undone.
+
+The project still has exactly one timing reference, selected as **Mix**.
+Additional mix-type tracks imported through **Import audio tracks** do not
+replace it or reset timing. All audio stays on the shared timeline, with one
+aligned source per track; this is not a clip arranger or multitrack mixer.
+
+A single MIDI export has 15 independent pitched channels plus the drum channel.
+For larger projects, use **File > Export individual MIDI files...** to create a
+new folder with one MIDI per selected track (and a separate chord MIDI if chosen).
+This avoids channel exhaustion and keeps overlapping parts independent.
+Headless commands accept track IDs or unique names/types; use `info` to list IDs.
+An ambiguous type or name is rejected instead of choosing an arbitrary track.
+
+### Record a stem over a backing track
+
+Import a backing mix first, or create a reference from stems. For a
+Band-in-a-Box song, render a WAV in Band-in-a-Box and import that WAV; direct
+MGU import is not supported. Set the play cursor where the performance should
+start, then choose **File > Record new track over mix...** and select its type.
+
+Choose a mono input and stereo output on compatible audio devices. Use
+headphones to avoid recording the backing through the microphone. The horizontal
+input meter works before and during recording: green is below -12 dBFS, yellow
+is -12 to -6 dBFS, and red is above -6 dBFS. Adjust the device gain to avoid
+clipping. Opening the recording window opens the selected input for metering;
+the meter does not save audio.
+
+The **Metronome click** checkbox shares its state with **View > Metronome
+click**. When enabled it plays during the one-bar count-in and the backing;
+when disabled the one-bar count-in is silent. The app captures only the first
+input channel, not the backing or clicks, and does not provide live microphone
+monitoring; use your interface's direct monitoring if needed. Stop to finish
+early, or record to the end of the backing. If clipping is reported, lower the
+input level and retry.
+
+**Calibrate latency...** measures the selected input/output round trip. Turn
+off direct input monitoring and lower the output level; connect the selected
+line/headphone output to the input with a suitable cable, then run the test.
+Never connect a powered speaker output to an input. Alternatively, place a
+microphone near a speaker; this also measures sound travel time. The app plays
+a short tone and updates **Latency correction** only if it detects the tone
+clearly. Reconnect your instrument afterward. The setting is remembered even
+if you cancel the recording window; recalibrate after changing devices or
+buffer settings. This is separate from MIDI and tapping latency.
+
+**Audition with backing** plays the take from the chosen start. Fine-tune
+**Latency correction** if necessary: positive values move the take earlier.
+**Record** retries, **Keep take** adds it as a full-length, padded
+project stem, and **Cancel** discards it. Save the project after keeping it.
+Keeping a take creates a new track even if that type already exists. To replace
+one specific track instead, select it and use **Track > Record into selected
+track...**; replacing its audio requires confirmation and preserves authored
+notes while clearing detected notes.
+
+The devices must support simultaneous input and output at the mix sample rate.
+Device errors or dropped buffers are reported; choose compatible devices or
+resample the backing externally if necessary. Recording stops at the backing's
+end and does not extend the project.
 
 ## 5. Transcribe and correct notes
 
@@ -364,7 +482,7 @@ The automatic dictionary route uses normalized pitch support over the first
 Older saved detections have unknown scores and appear only at **All**; analyze
 again to obtain scores. **All** includes the detector's returned candidates,
 not notes excluded by its internal decoder thresholds or pitch range.
-New saves use project schema 5; schema 3 and 4 projects still open, but older app
+New saves use project schema 6; schema 3, 4 and 5 projects still open, but older app
 versions cannot read new saves.
 
 ### Running detection
@@ -399,7 +517,7 @@ the status text to read the full message, including any original line breaks.
 
 **Navigate** with **Previous** / **Next** (Left / Right arrow, or PgUp / PgDn);
 each step scrolls half a screen. The label between them
-shows the visible bars. **|<<** beside Play (also **Home** or **View > Rewind to start**)
+shows the visible bars. **|<<** in the navigation row (also **Home** or **View > Rewind to start**)
 stops playback and moves the green play cursor to the start of the screen.
 Press Home again there to return to the beginning of the song.
 Holding an arrow key does not queue every bar: automatic analysis waits for
@@ -816,6 +934,14 @@ meter. It defaults to 1/4 (a quarter note) and remembers your selection
 between launches. Dragging from an empty cell overrides this click length.
 Notes still stop at the audio end or the next note of the same pitch.
 
+**Accept all on screen**, beside the **AI notes** slider (also in **Edit**),
+confirms all displayed AI notes in the active track's current bar window,
+at all pitches. It respects the slider and existing edits, leaves other
+tracks and notes outside the window unchanged, and keeps each note's full
+length even if it crosses the window boundary. Already authored notes are
+unchanged. The whole batch supports one Undo/Redo step; save the project
+to retain the confirmations.
+
 Moving keeps the note's length, velocity and lyric, but clips its release at
 the audio end or the next note of the same pitch, as other note edits do.
 Dragging left cannot move a note before beat zero. A click without dragging
@@ -839,7 +965,7 @@ explicitly clears the label, rather than restoring automatic recognition.
 Splitting keeps an edited lyric on the first half only; joining combines the
 two displayed lyrics when either has been edited. Without manual edits,
 recognized words continue to match by their audio times. Save the project to
-keep edits (schema 5; older schema 3/4 projects remain readable).
+keep edits (schema 6; older schema 3/4/5 projects remain readable).
 
 Onset markers follow the resolved note starts: simultaneous notes share one
 marker, and a marker disappears when its last note is removed or moved.
@@ -1049,13 +1175,42 @@ Undo and redo work in the Chords view too. Playback adds voiced chords.
 
 The play cursor is a vertical green line with an upward-pointing triangle on
 the bar-labeled x-axis. Click that axis to position it without snapping to the
-note grid. **Play** (or Space) plays from the cursor; **Stop** (or Space again)
-stops and leaves the cursor at that position. While stopped, moving to another
+note grid. **Play** (or Space) plays from the cursor; the button becomes **Pause**.
+Space again pauses at the current position; Play/Space resumes there.
+**Stop** (**Shift+Space**) stops and returns to where the playback run began,
+even after pausing, seeking, or changing speed/balance. Clicking the time axis
+during playback continues from the clicked position; seeking to the audio end
+stops there. While stopped, moving to another
 section with the arrow keys, navigation buttons, or song overview moves the
 cursor to the start of the new screen. During playback, screen changes never
 seek or restart the audio; the view follows the playing cursor.
 **Home** moves to the start of the screen; a second Home, or Home
 when already there, moves to the beginning of the song.
+
+The shared transport is available in **Tracks**, **Editor**, and **Chords**.
+**|<** (**Ctrl+Home**) stops and returns directly to audio time zero, including
+any pickup before bar 1. **<<** / **>>** (**Alt+Left** / **Alt+Right**) moves the
+cursor one bar backward/forward using the project tempo map, continuing to play
+if already playing. The readout shows **bar:beat** (fractional meter beats) and
+**minutes:seconds.milliseconds** of source audio, independent of playback speed.
+**Record...** (**R**) opens the existing role selection and new-track recording
+dialog; it does not immediately record or overwrite a track. The **Click**
+button toggles the metronome.
+
+To repeat a region, position the cursor and press **In** (**I**), then move
+later and press **Out** (**O**). **Loop** (**L**) enables repeat; the adjacent
+readout shows its bar/beat boundaries. Markers do not snap to the editing grid
+and are stored as exact musical positions following the tempo map.
+Out must follow In by at least 0.1 seconds, and the region must fit inside the
+selected source. Starting outside the region begins at In; starting or seeking
+inside it plays from that position, wraps from Out to In, and keeps repeating.
+Source audio, synthesized notes/chords, clicks, and external MIDI repeat together
+at the selected speed. Audio is prepared once per playback/settings change, not
+reloaded each pass. External MIDI notes are released at loop boundaries and on
+pause/stop. Disabling Loop continues beyond Out; **View > Clear loop** removes
+the markers. Loop markers are not saved and clear when opening/creating a project.
+Downbeat tapping temporarily bypasses looping and disables the transport's
+editing/record controls; Space continues to mark downbeats.
 
 Use **[** to scrub left and **]** to scrub right. Each press moves the cursor
 by one CQT time bin (256 samples at 22,050 Hz, about 11.6 ms), but previews

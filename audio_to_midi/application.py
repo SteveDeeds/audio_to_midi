@@ -20,17 +20,16 @@ from audio_to_midi.vocal_settings import VOCAL_MODELS
 from audio_to_midi.evidence_cache import checksum
 
 
-def add_stem(project: Project, path: Path, role: str) -> Track:
+def add_stem(project: Project, path: Path, role: str, *, name: str = "") -> Track:
     if role not in MODELS:
         raise ValueError(f"Unknown stem role: {role}")
     path = path.resolve(strict=True)
     info = _stem_info(project, path)
-    if any(t.role == role for t in project.tracks):
-        raise ValueError(f"A {role} track already exists in this project.")
     track = Track(
         id=uuid.uuid4().hex, role=role, audio_path=str(path),
         duration=info.duration, sample_rate=info.samplerate,
         model=MODELS[role][0] if MODELS[role] else "",
+        name=name,
     )
     track.settings["feature_schema"] = "legacy-cqt-v1"
     project.tracks.append(track)
@@ -307,12 +306,12 @@ class HarmonySources:
     """
 
     chords: tuple[str, ...]
-    bass: str | None = None
-    vocals: str | None = None
+    bass: tuple[str, ...] = ()
+    vocals: tuple[str, ...] = ()
     from_stems: bool = False
 
     def identity(self) -> tuple:
-        paths = (*self.chords, self.bass, self.vocals)
+        paths = (*self.chords, *self.bass, *self.vocals)
         return tuple(media_identity(p) if p and Path(p).exists() else p for p in paths)
 
 
@@ -324,17 +323,18 @@ def harmony_sources(project: Project) -> HarmonySources:
     (scoops, vibrato and melody passing tones) and only help the key, unless the
     other stems are silent.
     """
-    usable = {
-        t.role: t.audio_path for t in project.tracks
+    usable = [
+        t for t in project.tracks
         if t.audio_path and Path(t.audio_path).exists()
-    }
-    harmonic = tuple(usable[role] for role in HARMONY_ROLES if role in usable)
+    ]
+    harmonic = tuple(t.audio_path for t in usable if t.role in HARMONY_ROLES)
     if not harmonic:
         if not project.mix_path:
             raise ValueError("Import a mix before detecting chords.")
         return HarmonySources((project.mix_path,))
-    bass = usable.get("bass")
-    return HarmonySources(harmonic + ((bass,) if bass else ()), bass, usable.get("vocals"), True)
+    bass = tuple(t.audio_path for t in usable if t.role == "bass")
+    vocals = tuple(t.audio_path for t in usable if t.role == "vocals")
+    return HarmonySources(harmonic + bass, bass, vocals, True)
 
 
 def stems_for_chords(project: Project) -> bool:
@@ -384,12 +384,12 @@ def harmony_audio(project: Project, cancelled: Callable[[], bool] = lambda: Fals
         mix = _load_sum(sources.chords, cancelled)
         return mix, None, mix
     # The bass is left out of the key: a loud bass dwelling on IV pulls the key there.
-    harmonic = _load_sum([p for p in sources.chords if p != sources.bass], cancelled)
-    bass_audio = _load_sum([sources.bass], cancelled) if sources.bass else None
+    harmonic = _load_sum([p for p in sources.chords if p not in sources.bass], cancelled)
+    bass_audio = _load_sum(sources.bass, cancelled) if sources.bass else None
     chord_audio = harmonic if bass_audio is None else _add(harmonic, bass_audio)
     key_audio = harmonic
     if sources.vocals:
-        vocals = _load_sum([sources.vocals], cancelled)
+        vocals = _load_sum(sources.vocals, cancelled)
         if _rms(chord_audio) < 0.05 * _rms(vocals):  # a cappella: the voice is the harmony
             chord_audio = _add(chord_audio, vocals)
             key_audio = _add(harmonic, vocals)
