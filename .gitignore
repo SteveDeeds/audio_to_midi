@@ -27,3 +27,7 @@ cache/
 
 # Local bass sampling audio and self-contained listening report
 /experimental/outputs/bass-sample-review/
+# Benchmark tools, datasets and rendered audio
+/tools/
+experimental/benchmark/data/
+experimental/benchmark/runs/
