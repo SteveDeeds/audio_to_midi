@@ -1325,3 +1325,27 @@ For an environment report, run:
 For architecture and validation notes, see the
 [execution plan](execution-plan.md); for the interface design, see the
 [UI redesign plan](ui-redesign-plan.md).
+## Notes from similar bars (SSM)
+
+In a track's editor, choose **Model > Suggest notes from similar bars...** after
+correcting or confirming notes in that track. The app compares complete bars in
+the current window with corrected bars anywhere in the same stem. Analysis runs
+in the background; extracted features are kept in the disposable evidence cache.
+
+The preview lists source bar, target bar, MIDI pitch, quarter-note position and
+length, and acoustic similarity. Uncheck unwanted suggestions and choose
+**Accept selected**, or cancel without changing notes. Acceptance is one
+Undo/Redo operation and survives project save/reload. Accepted notes keep their
+source bar/note provenance and are not used as new repeat donors.
+
+This first version only adds missing notes to bars with **no user edits or
+rejections**, including onset feedback. It does not copy whole bars, rests, lyrics, notes crossing barlines,
+or notes off the sixteenth-note analysis grid. It never replaces an existing
+same-pitch note; bass/vocal proposals also avoid overlapping other generated
+voices. Conflicting corrected donors are withheld.
+
+Both the downbeat-aligned CQT and Mel SSM scores, and the matching local note
+intervals, must reach **0.98**. Silence supplies no similarity evidence. These
+scores are heuristic spectral matches, not calibrated probabilities or proof of
+identical notation. The app does not transpose or time-warp repeats. At least
+four complete bars of audio are required; timing anchors control slice boundaries.

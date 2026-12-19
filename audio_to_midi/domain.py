@@ -231,8 +231,8 @@ class NoteStore:
         self.authored = _ordered(self.authored)
 
     def author(self, start: Fraction, end: Fraction, pitch: int, velocity: int = 100,
-               lyric: str | None = None) -> Note:
-        note = Note(uuid4().hex, start, end, pitch, velocity, "authored", lyric=lyric)
+               lyric: str | None = None, *, source: str = "authored") -> Note:
+        note = Note(uuid4().hex, start, end, pitch, velocity, source, lyric=lyric)
         for existing in self.authored:
             if (existing.start, existing.end, existing.pitch, existing.velocity, existing.lyric) == (
                     start, end, pitch, velocity, lyric):

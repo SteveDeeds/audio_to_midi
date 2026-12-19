@@ -37,11 +37,12 @@ from audio_to_midi.application import (
 )
 from audio_to_midi.chord_view import ChordView
 from audio_to_midi.dialogs import (
-    DrumLanesDialog, NoteInfoDialog, PlaybackSettingsDialog, StemImportDialog,
+    DrumLanesDialog, NoteInfoDialog, PlaybackSettingsDialog, RepeatSuggestionsDialog, StemImportDialog,
     TappingCalibrationDialog, TimingDialog,
 )
 from audio_to_midi.drum_lanes import DrumLane, drum_name, lanes_for, remap_generated, set_lanes
 from audio_to_midi.domain import Note, Project, Track
+from audio_to_midi.repeats import RepeatSuggestion, analyze as analyze_repeats
 from audio_to_midi.instruments import InstrumentExport, eligibility as instrument_eligibility, extract_instrument
 from audio_to_midi.feedback import FeedbackError, FeedbackJournal, note_data
 from audio_to_midi.midi import export_midi, export_musicxml, import_notes
@@ -352,6 +353,7 @@ class ProjectWindow(QMainWindow):
         model = bar.addMenu("&Transcription")
         self._act(model, "analyze", "Analyze &visible bars", lambda: self._analyze(False))
         self._act(model, "analyze_all", "Analyze &whole track", lambda: self._analyze(True))
+        self._act(model, "repeat_notes", "Suggest notes from similar bars...", self._suggest_repeat_notes)
         self.auto = self._act(model, "auto", "&Reanalyze after edits",
                                lambda checked: self._queue_visible() if checked else self._cancel(analysis_only=True),
                               checkable=True)
@@ -839,6 +841,12 @@ class ProjectWindow(QMainWindow):
                 "Choose the track editor with AI notes in the current bar window, and finish tapping first.",
             ),
             "analyze": (transcribable, "Choose a transcribable stem."),
+            "repeat_notes": (
+                bool(track and track.audio_path
+                     and any(n.source == "authored" for n in track.notes.authored))
+                and not busy and not tapping and not self.tracks_mode,
+                "Choose the track editor with audio and manually corrected notes; finish the current task first.",
+            ),
             "drum_lanes": (bool(track and track.role == "drums"), "Choose a drums track first."),
             "analyze_all": (
                 transcribable and track is not None and track.model not in VOCAL_MODELS,
@@ -2013,6 +2021,59 @@ class ProjectWindow(QMainWindow):
                     record_drum(track, self.project, note.start, note.end, note.pitch, True)
         self._edited(track)
         self.status.setText(f"Accepted {len(notes)} AI note{'s' if len(notes) != 1 else ''} on screen.")
+
+    def _suggest_repeat_notes(self) -> None:
+        track = self._require_transcribable()
+        if self.tracks_mode or self.tapping:
+            raise ValueError("Open the track editor and finish downbeat tapping first.")
+        snapshot = deepcopy(track)
+        grid = self.project.grid
+        result_token = token(self.project, track)
+        start, end = self.timeline.start, self.timeline.end
+
+        def work(cancelled):
+            return analyze_repeats(snapshot, grid, start, end, cancelled)
+
+        def preview(suggestions):
+            self._accept_repeat_notes(result_token, suggestions)
+
+        self._run(work, preview, kind="repeats",
+                  message="Comparing corrected bars with this window's untouched bars...")
+
+    def _accept_repeat_notes(self, result_token, suggestions: list[RepeatSuggestion]) -> None:
+        if (self.active is None or self.active.id != result_token.track_id
+                or token(self.project, self.active) != result_token):
+            self.status.setText("Repeat suggestions discarded because the track, audio, timing or edits changed.")
+            return
+        if not suggestions:
+            self.status.setText(
+                "No supported missing notes found in untouched complete bars. "
+                "Both CQT and Mel bar/note similarity must reach 0.98; donor notes must fit sixteenth slices.")
+            return
+        dialog = RepeatSuggestionsDialog(self, suggestions)
+        if dialog.exec() != RepeatSuggestionsDialog.DialogCode.Accepted:
+            self.status.setText("Repeat suggestions not accepted; notes are unchanged.")
+            return
+        track = self.active
+        if track is None or token(self.project, track) != result_token:
+            raise ValueError("The track changed while reviewing repeat suggestions; try again.")
+        selected = dialog.selected()
+        if not selected:
+            self.status.setText("No repeat suggestions selected; notes are unchanged.")
+            return
+        with self._feedback_edit(track, "add"):
+            self._checkpoint(track.id)
+            for suggestion in selected:
+                note = suggestion.source_note
+                track.notes.author(
+                    suggestion.start, suggestion.end, note.pitch, note.velocity,
+                    source=f"repeat:{suggestion.source_bar}:{note.id}",
+                )
+                record_onset(track, suggestion.start, True)
+                if track.role == "drums":
+                    record_drum(track, self.project, suggestion.start, suggestion.end, note.pitch, True)
+        self._edited(track)
+        self.status.setText(f"Accepted {len(selected)} repeat suggestions. Undo restores the previous notes.")
 
     def _select_at(self, start: Fraction, pitch: int) -> None:
         match = next((n for n in self._rows if n.start == start and n.pitch == pitch), None)

@@ -120,6 +120,70 @@ class EditorTests(unittest.TestCase):
         self.make_vocal()
         self.assertTrue(self.window.actions["extract_instrument"].isEnabled())
 
+    def test_repeat_analysis_uses_snapshot_and_visible_window(self):
+        self.track.notes.author(F(0), F(1), 28)
+        self.window._refresh()
+        self.assertTrue(self.window.actions["repeat_notes"].isEnabled())
+        with patch.object(self.window, "_run") as run, patch(
+            "audio_to_midi.ui.analyze_repeats", return_value=[]
+        ) as analyze:
+            self.window._suggest_repeat_notes()
+            self.track.notes.author(F(1), F(2), 40)
+            self.assertEqual(run.call_args.args[0](lambda: False), [])
+            snapshot = analyze.call_args.args[0]
+            self.assertEqual(len(snapshot.notes.authored), 1)
+            self.assertEqual(analyze.call_args.args[2:4],
+                             (self.window.timeline.start, self.window.timeline.end))
+            self.assertEqual(run.call_args.kwargs["kind"], "repeats")
+
+    def test_repeat_preview_checkboxes_choose_notes_without_editing(self):
+        from audio_to_midi.dialogs import RepeatSuggestionsDialog
+        from audio_to_midi.repeats import RepeatSuggestion
+
+        note = Note("donor", F(0), F(1), 28, source="authored")
+        suggestions = [RepeatSuggestion(1, 2, note, F(4), F(5), .99),
+                       RepeatSuggestion(1, 3, note, F(8), F(9), .99)]
+        dialog = RepeatSuggestionsDialog(self.window, suggestions)
+        self.assertEqual(dialog.selected(), suggestions)
+        dialog.table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        self.assertEqual(dialog.selected(), suggestions[1:])
+        self.assertEqual(self.track.notes.authored, [])
+        dialog.close()
+
+    def test_repeat_acceptance_is_one_undoable_edit_with_saved_provenance(self):
+        from audio_to_midi.repeats import RepeatSuggestion
+
+        self.track.notes.author(F(0), F(1), 28)
+        suggestion = RepeatSuggestion(1, 2, self.track.notes.authored[0], F(4), F(5), .99)
+        current = token(self.window.project, self.track)
+        with patch("audio_to_midi.ui.RepeatSuggestionsDialog") as dialog:
+            dialog.DialogCode.Accepted = 1
+            dialog.return_value.exec.return_value = 1
+            dialog.return_value.selected.return_value = [suggestion]
+            self.window._accept_repeat_notes(current, [suggestion])
+        self.assertEqual(len(self.track.notes.authored), 2)
+        self.assertTrue(self.track.notes.authored[-1].source.startswith("repeat:1:"))
+        self.window._undo()
+        self.assertEqual(len(self.track.notes.authored), 1)
+        self.window._redo()
+        self.assertEqual(len(self.track.notes.authored), 2)
+
+    def test_repeat_preview_discarded_after_edits_and_cancel_does_not_publish(self):
+        from audio_to_midi.repeats import RepeatSuggestion
+
+        self.track.notes.author(F(0), F(1), 28)
+        suggestion = RepeatSuggestion(1, 2, self.track.notes.authored[0], F(4), F(5), .99)
+        old = token(self.window.project, self.track)
+        self.track.notes.author(F(1), F(2), 40)
+        with patch("audio_to_midi.ui.RepeatSuggestionsDialog") as dialog:
+            self.window._accept_repeat_notes(old, [suggestion])
+            dialog.assert_not_called()
+            dialog.DialogCode.Accepted = 1
+            dialog.return_value.exec.return_value = 0
+            self.window._accept_repeat_notes(token(self.window.project, self.track), [suggestion])
+        self.assertEqual(len(self.track.notes.authored), 2)
+        self.assertEqual(self.track.notes.generated, [])
+
     def test_instrument_completion_shows_playable_preset_and_archive_paths(self):
         from audio_to_midi.instruments import InstrumentExport
         result = InstrumentExport(self.root, self.root / "Bass.dspreset", self.root / "Bass.zip", 45., 0)

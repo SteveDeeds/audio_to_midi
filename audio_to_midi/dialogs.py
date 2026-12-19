@@ -19,6 +19,46 @@ from audio_to_midi.timebase import beat_bpm, quarter_bpm
 from audio_to_midi.preview import tapping_calibration, tapping_offset
 from audio_to_midi.drum_lanes import DrumLane, drum_name, lanes_for, validate_lanes
 from audio_to_midi.domain import Track
+from audio_to_midi.repeats import RepeatSuggestion
+
+
+class RepeatSuggestionsDialog(QDialog):
+    def __init__(self, parent, suggestions: list[RepeatSuggestion]):
+        super().__init__(parent)
+        self.setWindowTitle("Notes from similar bars")
+        self.resize(760, 440)
+        self.suggestions = suggestions
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "These are acoustic-repeat suggestions, not verified notes. Uncheck any you do not want.\n"
+            "Only missing notes in untouched bars are offered; no rests, lyrics or whole bars are copied.\n"
+            "Similarity is a spectral match score, not a probability. Acceptance is one undoable edit.")
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        self.table = QTableWidget(len(suggestions), 6)
+        self.table.setHorizontalHeaderLabels(["Accept", "Source bar", "Target bar", "MIDI pitch",
+                                             "Position / length (quarters)", "Similarity"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        for row, suggestion in enumerate(suggestions):
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            check.setCheckState(Qt.CheckState.Checked)
+            self.table.setItem(row, 0, check)
+            local = suggestion.start - (suggestion.target_bar - 1) * parent.project.grid.bar_beats
+            values = (str(suggestion.source_bar), str(suggestion.target_bar),
+                      str(suggestion.source_note.pitch),
+                      f"{local} / {suggestion.end - suggestion.start}", f"{suggestion.similarity:.3f}")
+            for column, text in enumerate(values, 1):
+                item = QTableWidgetItem(text)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, column, item)
+        self.table.resizeColumnsToContents()
+        layout.addWidget(self.table)
+        layout.addWidget(_buttons(self, "Accept selected"))
+
+    def selected(self) -> list[RepeatSuggestion]:
+        return [s for row, s in enumerate(self.suggestions)
+                if self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
 
 
 class DrumLanesDialog(QDialog):
