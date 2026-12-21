@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import soundfile as sf
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, qInstallMessageHandler
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from audio_to_midi.adapters import Prediction
@@ -1634,27 +1634,52 @@ class EditorTests(unittest.TestCase):
         window = self.window
         window.folder = self.root / "project"
         window._save()
-        clean_title = f"{window.project.name} - Audio to MIDI"
+        clean_title = f"{window.project.name}[*] - Audio to MIDI"
         self.assertEqual(window.windowTitle(), clean_title)
+        self.assertFalse(window.isWindowModified())
         window._navigate(1)
         self.assertEqual(window.windowTitle(), clean_title)
+        self.assertFalse(window.isWindowModified())
         window.confidence_slider.setValue(75)
-        self.assertEqual(window.windowTitle(), f"{window.project.name}* - Audio to MIDI")
+        self.assertEqual(window.windowTitle(), clean_title)
+        self.assertTrue(window.isWindowModified())
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.assertFalse(window._confirm_replace())
         window._undo()
         self.assertEqual(window.windowTitle(), clean_title)
+        self.assertFalse(window.isWindowModified())
         with patch.object(QMessageBox, "question") as question:
             self.assertTrue(window._confirm_replace())
         question.assert_not_called()
         window._redo()
-        self.assertIn("*", window.windowTitle())
+        self.assertTrue(window.isWindowModified())
         with patch("audio_to_midi.ui.save_project", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(OSError, "disk full"):
                 window._save()
-        self.assertIn("*", window.windowTitle())
+        self.assertTrue(window.isWindowModified())
         window._save()
         self.assertEqual(window.windowTitle(), clean_title)
+        self.assertFalse(window.isWindowModified())
+
+    def test_modified_state_updates_do_not_emit_qt_title_warnings(self):
+        messages = []
+        previous = qInstallMessageHandler(lambda _kind, _context, message: messages.append(message))
+        try:
+            self.window.folder = self.root / "project"
+            self.window._save()
+            self.window.show()
+            self.app.processEvents()
+            self.window.confidence_slider.setValue(75)
+            self.assertTrue(self.window.isWindowModified())
+            self.window._undo()
+            self.assertFalse(self.window.isWindowModified())
+            self.window._redo()
+            self.assertTrue(self.window.isWindowModified())
+            self.window._save()
+            self.assertFalse(self.window.isWindowModified())
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([message for message in messages if "QWidget::setWindowModified" in message], [])
 
     def test_checking_clean_timing_metadata_does_not_create_changes(self):
         window = self.window
@@ -1667,7 +1692,7 @@ class EditorTests(unittest.TestCase):
             self.assertTrue(window._confirm_replace())
         question.assert_not_called()
         self.assertEqual(window.project, before)
-        self.assertNotIn("*", window.windowTitle())
+        self.assertFalse(window.isWindowModified())
 
     def test_save_existing_project_has_no_dialog_and_exit_has_no_warning(self):
         from PySide6.QtGui import QCloseEvent
@@ -1713,7 +1738,7 @@ class EditorTests(unittest.TestCase):
             self.window._open()
             self.assertTrue(self.window._confirm_replace())
         question.assert_not_called()
-        self.assertNotIn("*", self.window.windowTitle())
+        self.assertFalse(self.window.isWindowModified())
         self.window.project.tracks[0].training.append({"label": 1})
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.assertFalse(self.window._confirm_replace())
@@ -1723,7 +1748,7 @@ class EditorTests(unittest.TestCase):
 
         window = ProjectWindow()
         try:
-            self.assertNotIn("*", window.windowTitle())
+            self.assertFalse(window.isWindowModified())
             with patch.object(QMessageBox, "question") as question:
                 self.assertTrue(window._confirm_replace())
             question.assert_not_called()
@@ -1731,7 +1756,7 @@ class EditorTests(unittest.TestCase):
                 QFileDialog, "getExistingDirectory", return_value=str(self.root),
             ):
                 window._new()
-            self.assertNotIn("*", window.windowTitle())
+            self.assertFalse(window.isWindowModified())
             with patch.object(QMessageBox, "question") as question:
                 self.assertTrue(window._confirm_replace())
             question.assert_not_called()
@@ -1749,7 +1774,7 @@ class EditorTests(unittest.TestCase):
         with patch.object(QFileDialog, "getExistingDirectory", return_value=""):
             self.window._save()
         self.assertIsNone(self.window.folder)
-        self.assertIn("*", self.window.windowTitle())
+        self.assertTrue(self.window.isWindowModified())
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.assertFalse(self.window._confirm_replace())
 
@@ -1763,7 +1788,7 @@ class EditorTests(unittest.TestCase):
         self.window.session.pin(0, 1)
         before = deepcopy(self.window.project)
         self.window._refresh()
-        self.assertIn("*", self.window.windowTitle())
+        self.assertTrue(self.window.isWindowModified())
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             self.assertFalse(self.window._confirm_replace())
         self.assertEqual(self.window.project, before)
@@ -1776,7 +1801,7 @@ class EditorTests(unittest.TestCase):
         self.window._save()
         result = Prediction(F(0), F(4), (Note("generated", F(0), F(1), 60),), ())
         self.window._publish((token(self.window.project, self.track), result))
-        self.assertIn("*", self.window.windowTitle())
+        self.assertTrue(self.window.isWindowModified())
         event = QCloseEvent()
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question:
             self.window.closeEvent(event)

@@ -126,7 +126,8 @@ creating a new one warns only when there are changes since the last successful
 save (including analysis results). A failed or canceled save leaves those
 changes unsaved. An asterisk (`*`) after the project name in the window title
 marks unsaved changes and disappears after saving or undoing back to the saved
-content. Merely viewing a project does not trigger the discard warning.
+content. Qt manages this marker through the window's modified state. Merely
+viewing a project does not trigger the discard warning.
 
 ## 3. Count the bars (Mix view)
 

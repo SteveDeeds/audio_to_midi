@@ -147,7 +147,7 @@ class ProjectWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Audio to MIDI")
+        self.setWindowTitle("Audio to MIDI[*]")
         self.resize(1280, 820)
         self.project = Project.create("Untitled", Grid())
         self.folder: Path | None = None
@@ -2346,8 +2346,8 @@ class ProjectWindow(QMainWindow):
 
     def _update_window_title(self) -> None:
         unsaved = self._project_snapshot() != self._saved_project
+        self.setWindowTitle(f"{self.project.name}[*] - Audio to MIDI")
         self.setWindowModified(unsaved)
-        self.setWindowTitle(f"{self.project.name}{'*' if unsaved else ''} - Audio to MIDI")
 
     def _confirm_replace(self) -> bool:
         self._update_window_title()
